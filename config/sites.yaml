@@ -1,60 +1,67 @@
 global:
-  project_name: "DOH Data Quality Monitoring System"
+  project_name: "ระบบตรวจสอบคุณภาพเว็บไซต์อัตโนมัติ (DOH Anamai Watchdog)"
   organization: "กรมอนามัย กระทรวงสาธารณสุข"
-  max_workers: 8
+  max_workers: 12
   request_timeout_sec: 15
   max_retries: 3
   retry_backoff_sec: 2
   slow_page_threshold_sec: 8.0
   oversized_file_mb: 50.0
   user_agents:
-    desktop: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 DOH-DQ-Monitor/1.0"
+    desktop: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 DOH-Anamai-Watchdog/2.0"
     googlebot: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
     mobile: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
 sites:
   - id: "main_web"
-    name: "เว็บไซต์หลัก กรมอนามัย"              # <<< แก้เป็นชื่อเว็บที่ 1
-    base_url: "https://example1.moph.go.th"    # <<< แก้เป็น URL จริงของเว็บที่ 1
+    name: "เว็บไซต์หลัก กรมอนามัย"
+    base_url: "https://anamai.moph.go.th"
     enabled: true
     owner_default: "IT_INFRA"
-    min_expected_pages: 5                      # ถ้าสแกนได้น้อยกว่านี้จะขึ้น SCAN_FAILED
-    mandatory_links_text:                      # ข้อความเมนูที่ต้องมีบนหน้าแรก (ไม่เช็กใส่ [])
-      - "หน้าแรก"
-      - "ติดต่อเรา"
+    min_expected_pages: 10
+    mandatory_links_text: []
     crawl:
-      max_pages: 100
-      max_depth: 3
+      max_pages: 0               # 0 = สแกนทุกหน้าไม่จำกัด
+      max_depth: 0               # 0 = ไล่ลิงก์ทุกระดับความลึกไม่จำกัด
+      max_files: 0               # 0 = ตรวจไฟล์แนบทุกไฟล์ที่พบไม่จำกัด
+      max_scan_minutes: 45       # กันสแกนค้างเกินเวลา (0 = ไม่จำกัดเวลา)
+      max_variants_per_path: 50  # กันลูปหน้าปฏิทิน/ตัวกรอง query ซ้ำไม่รู้จบ
       check_ssl: true
       check_files: true
       check_sitemap: true
       check_cloaking: true
 
   - id: "portal_2"
-    name: "พอร์ทัลที่ 2"                        # <<< แก้เป็นชื่อเว็บที่ 2
-    base_url: "https://example2.moph.go.th"    # <<< แก้เป็น URL จริงของเว็บที่ 2
-    enabled: true
+    name: "พอร์ทัลที่ 2"
+    base_url: "https://ใส่ลิงก์เว็บที่-2-ตรงนี้"
+    enabled: false               # <<< ใส่ลิงก์จริงแล้วเปลี่ยนเป็น true
     owner_default: "CONTENT_TEAM"
     min_expected_pages: 3
     mandatory_links_text: []
     crawl:
-      max_pages: 80
-      max_depth: 2
+      max_pages: 0
+      max_depth: 0
+      max_files: 0
+      max_scan_minutes: 45
+      max_variants_per_path: 50
       check_ssl: true
       check_files: true
       check_sitemap: true
       check_cloaking: true
 
   - id: "portal_3"
-    name: "พอร์ทัลที่ 3"                        # <<< แก้เป็นชื่อเว็บที่ 3
-    base_url: "https://example3.moph.go.th"    # <<< แก้เป็น URL จริงของเว็บที่ 3
-    enabled: true
+    name: "พอร์ทัลที่ 3"
+    base_url: "https://ใส่ลิงก์เว็บที่-3-ตรงนี้"
+    enabled: false               # <<< ใส่ลิงก์จริงแล้วเปลี่ยนเป็น true
     owner_default: "CONTENT_TEAM"
     min_expected_pages: 3
     mandatory_links_text: []
     crawl:
-      max_pages: 80
-      max_depth: 2
+      max_pages: 0
+      max_depth: 0
+      max_files: 0
+      max_scan_minutes: 45
+      max_variants_per_path: 50
       check_ssl: true
       check_files: true
       check_sitemap: true
