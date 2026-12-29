@@ -1,0 +1,28 @@
+maintenance_mode:
+  enabled: false
+  until: ""           # ถ้าจะพักตรวจชั่วคราว ใส่ "YYYY-MM-DD HH:MM" (เวลาไทย) เช่น "2026-12-31 18:00"
+  reason: ""
+
+# วลีสุขภาพ/ราชการที่อนุญาตให้ปรากฏบนเว็บได้ (ตัดออกก่อนตรวจคำต้องห้าม กันแจ้งเตือนผิดพลาด)
+allowed_context_phrases:
+  - "รณรงค์ต่อต้านการพนัน"
+  - "ป้องกันการพนัน"
+  - "ผลกระทบจากการพนัน"
+  - "ลดการพนัน"
+  - "โรคติดการพนัน"
+  - "พฤติกรรมเสี่ยงจากการพนัน"
+
+# โดเมนภายนอกที่ไว้ใจได้ ไม่ต้องนำไปเช็กเป็นลิงก์ต้องสงสัย (ต้องระบุ hostname ให้ตรงตัวรวม www.)
+ignored_domains_for_external_check:
+  - "moph.go.th"
+  - "www.moph.go.th"
+  - "facebook.com"
+  - "www.facebook.com"
+  - "youtube.com"
+  - "www.youtube.com"
+  - "youtu.be"
+  - "line.me"
+  - "page.line.me"
+
+# URL เฉพาะที่ต้องการข้ามการสแกน (ถ้าไม่มีเว้นเป็น [])
+ignored_urls: []
