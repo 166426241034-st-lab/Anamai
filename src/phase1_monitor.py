@@ -1,4 +1,4 @@
-"""DOH Data Quality Monitoring System — Phase 1 (Core Monitor & Unified Gmail Alert)."""
+"""DOH Data Quality Monitoring System — Phase 1 (Full-Site Concurrent Scan & Watchdog UI)."""
 
 import argparse
 import html
@@ -11,7 +11,7 @@ import socket
 import ssl
 import time
 import xml.etree.ElementTree as ET
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -19,7 +19,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse
 
 import requests
 import yaml
@@ -43,8 +43,20 @@ DOC_EXTENSIONS = (
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".rar", ".csv"
 )
 MEDIA_SKIP_EXTS = (
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".mp4", ".mp3", ".css", ".js"
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+    ".mp4", ".mp3", ".avi", ".mov", ".woff", ".woff2", ".ttf", ".eot", ".css", ".js", ".xml",
 )
+TRACKING_QUERY_KEYS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "fbclid", "gclid", "mc_cid", "mc_eid",
+}
+
+CATEGORY_META = {
+    "PAGE": ("เนื้อหา/หน้าเว็บ", "#0369a1", "#f0f9ff"),
+    "FILE": ("เอกสาร/ไฟล์แนบ", "#7c3aed", "#f5f3ff"),
+    "PERF_SSL": ("ความเร็วเว็บ / SSL", "#b45309", "#fffbeb"),
+    "SECURITY": ("ความมั่นคงปลอดภัย", "#be123c", "#fff1f2"),
+}
 
 
 def now_th() -> datetime:
@@ -62,18 +74,79 @@ def normalize_url(url: str) -> str:
     p = urlparse(clean)
     if p.scheme in ("http", "https") and p.hostname:
         path = p.path.rstrip("/") if len(p.path) > 1 else p.path
-        return p._replace(netloc=p.netloc.lower(), path=path).geturl()
+        if p.query:
+            filtered_qs = [
+                (k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+                if k.lower() not in TRACKING_QUERY_KEYS
+            ]
+            query = urlencode(filtered_qs, doseq=True)
+        else:
+            query = ""
+        return p._replace(netloc=p.netloc.lower(), path=path, query=query).geturl()
     return clean
+
+
+def host_variants(hostname: str) -> Set[str]:
+    h = (hostname or "").lower().strip()
+    if not h:
+        return set()
+    bare = h[4:] if h.startswith("www.") else h
+    return {bare, f"www.{bare}"}
+
+
+def extract_snippet(text: str, keyword: str, radius: int = 55) -> str:
+    if not text or not keyword:
+        return ""
+    idx = text.lower().find(keyword.lower())
+    if idx < 0:
+        return ""
+    start = max(0, idx - radius)
+    end = min(len(text), idx + len(keyword) + radius)
+    snippet = re.sub(r"\s+", " ", text[start:end]).strip()
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(text) else ""
+    return f"{prefix}{snippet}{suffix}"
+
+
+def describe_anchor(a_tag) -> str:
+    text = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True))
+    if not text:
+        img = a_tag.find("img")
+        if img and (img.get("alt") or img.get("title")):
+            text = f"[รูปภาพ: {(img.get('alt') or img.get('title')).strip()}]"
+        elif a_tag.get("title"):
+            text = f"[title: {a_tag.get('title').strip()}]"
+        elif a_tag.get("aria-label"):
+            text = f"[aria-label: {a_tag.get('aria-label').strip()}]"
+        else:
+            text = "(ไม่มีข้อความบนลิงก์)"
+    return text[:100]
+
+
+def describe_tag_location(tag) -> str:
+    parts = [f"<{tag.name}>"]
+    if tag.get("id"):
+        parts.append(f'id="{tag.get("id")}"')
+    classes = tag.get("class") or []
+    if classes:
+        parts.append(f'class="{" ".join(classes[:3])}"')
+    style = (tag.get("style") or "").strip()
+    if style:
+        parts.append(f'style="{style[:60]}"')
+    return " ".join(parts)
 
 
 @dataclass
 class Finding:
     site_id: str
     site_name: str
-    category: str       # AVAILABILITY | SSL | FILE | SECURITY | CLOAKING | SELF_CHECK
-    severity: str       # CRITICAL | WARNING | INFO
+    category: str          # PAGE | FILE | PERF_SSL | SECURITY
+    issue_type: str        # ชนิดปัญหาย่อยภาษาไทย เช่น ลิงก์เสีย, ไฟล์ PDF เสียหาย, พบคำต้องห้าม
+    severity: str          # CRITICAL | WARNING | INFO
     title: str
-    detail: str
+    explanation: str       # คำอธิบายภาษาคนว่าคืออะไร
+    location_detail: str   # จุดที่พบบนหน้าเว็บ (ข้อความบนปุ่ม/แท็ก HTML/บริบทรอบคำ)
+    root_cause: str        # สาเหตุเชิงเทคนิคแบบชัด ๆ
     page_url: str
     target_url: str = ""
     action_tip: str = ""
@@ -81,7 +154,7 @@ class Finding:
 
     @property
     def dedup_key(self) -> str:
-        return f"{self.site_id}|{self.category}|{self.severity}|{self.title}|{self.target_url or self.page_url}"
+        return f"{self.site_id}|{self.category}|{self.issue_type}|{self.severity}|{self.title}|{self.target_url or self.page_url}"
 
 
 @dataclass
@@ -94,8 +167,11 @@ class SiteResult:
     pages_ok: int = 0
     files_checked: int = 0
     files_ok: int = 0
+    ssl_checked: int = 0
     ssl_days_left: Optional[int] = None
     avg_response_sec: Optional[float] = None
+    scan_duration_sec: float = 0.0
+    stopped_by_time_limit: bool = False
     findings: List[Finding] = field(default_factory=list)
 
     @property
@@ -135,9 +211,10 @@ def is_maintenance_active(whitelist: Dict[str, Any]) -> Tuple[bool, str]:
     return True, mm.get("reason") or "อยู่ระหว่างปิดปรับปรุงระบบตามกำหนด"
 
 
-def create_session(user_agent: str, max_workers: int = 8) -> requests.Session:
+def create_session(user_agent: str, max_workers: int = 12) -> requests.Session:
     session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=max_workers * 2, pool_maxsize=max_workers * 2)
+    pool_size = max(24, max_workers * 3)
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     session.headers.update({
@@ -184,7 +261,7 @@ def check_ssl_days_left(url: str) -> Optional[int]:
         return None
     try:
         ctx = ssl.create_default_context()
-        with socket.create_connection((parsed.hostname, 443), timeout=6) as sock:
+        with socket.create_connection((parsed.hostname, 443), timeout=8) as sock:
             with ctx.wrap_socket(sock, server_hostname=parsed.hostname) as ssock:
                 cert = ssock.getpeercert()
                 exp_dt = datetime.strptime(
@@ -203,22 +280,26 @@ def strip_allowed_phrases(text: str, allowed_phrases: List[str]) -> str:
     return cleaned
 
 
-def is_element_hidden(tag, hidden_css_regexes: List[re.Pattern]) -> bool:
+def find_hidden_reason(tag, hidden_css_regexes: List[re.Pattern]) -> str:
     for node in [tag] + list(tag.parents):
         name = getattr(node, "name", "") or ""
         if name in ("[document]", "html", "body"):
             continue
         if name in ("head", "script", "style", "noscript", "template", "meta"):
-            return True
-        if node.has_attr("hidden") or (node.get("aria-hidden") or "").lower() == "true":
-            return True
+            return f"ซ่อนอยู่ในแท็ก <{name}>"
+        if node.has_attr("hidden"):
+            return f"ซ่อนด้วยแอตทริบิวต์ hidden บน {describe_tag_location(node)}"
+        if (node.get("aria-hidden") or "").lower() == "true":
+            return f'ซ่อนด้วย aria-hidden="true" บน {describe_tag_location(node)}'
         style = node.get("style") or ""
-        if any(rx.search(style) for rx in hidden_css_regexes):
-            return True
+        for rx in hidden_css_regexes:
+            if rx.search(style):
+                return f"ซ่อนด้วย CSS ({rx.pattern}) บน {describe_tag_location(node)}"
         classes = [c.lower() for c in (node.get("class") or [])]
-        if any(c in ("d-none", "hidden", "sr-only", "visually-hidden") for c in classes):
-            return True
-    return False
+        for c in ("d-none", "hidden", "sr-only", "visually-hidden"):
+            if c in classes:
+                return f'ซ่อนด้วย class="{c}" บน {describe_tag_location(node)}'
+    return ""
 
 
 def match_keyword(text_lower: str, kw: str) -> bool:
@@ -228,6 +309,18 @@ def match_keyword(text_lower: str, kw: str) -> bool:
     if re.fullmatch(r"[a-z0-9 ._-]+", k):
         return bool(re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", text_lower))
     return k in text_lower
+
+
+def locate_hidden_keyword(soup: BeautifulSoup, kw: str, allowed_phrases: List[str]) -> Tuple[str, str]:
+    """ค้นหาว่าคำต้องห้ามที่ซ่อนอยู่ในโค้ด HTML อยู่ตรงแท็กไหนและมีข้อความรอบข้างอย่างไร"""
+    for tag_name in ("script", "meta", "noscript", "template", "style", "a", "div", "span", "p"):
+        for tag in soup.find_all(tag_name):
+            raw_tag = strip_allowed_phrases(str(tag), allowed_phrases)
+            if match_keyword(raw_tag.lower(), kw):
+                snippet = extract_snippet(raw_tag, kw, radius=45)
+                return f"ซ่อนในโค้ดหลังบ้าน {describe_tag_location(tag)}", snippet
+    raw_all = strip_allowed_phrases(str(soup), allowed_phrases)
+    return "ซ่อนในซอร์สโค้ด HTML หลังบ้าน (ไม่แสดงผลหน้าเว็บปกติ)", extract_snippet(raw_all, kw, radius=45)
 
 
 def check_security_on_page(
@@ -245,7 +338,6 @@ def check_security_on_page(
     suspicious_domain_rxs = [re.compile(p, re.I) for p in (sec_rules.get("suspicious_domains_regex") or [])]
     dangerous_exts = tuple((sec_rules.get("dangerous_file_extensions") or []))
 
-    # 1. ตรวจคำต้องห้าม (พนัน / ลามก / สแปม) ในเนื้อหาที่แสดงหน้าบ้าน vs ซ่อนหลังบ้าน
     keyword_groups = [
         ("คำต้องห้ามเว็บพนัน", sec_rules.get("gambling_keywords") or []),
         ("คำต้องห้ามลามก/อนาจาร", sec_rules.get("nsfw_keywords") or []),
@@ -257,41 +349,57 @@ def check_security_on_page(
         t.decompose()
     visible_text = strip_allowed_phrases(visible_soup.get_text(" ", strip=True), allowed_phrases)
     visible_lower = visible_text.lower()
-    raw_lower = strip_allowed_phrases(str(soup), allowed_phrases).lower()
+    raw_html_clean = strip_allowed_phrases(str(soup), allowed_phrases)
+    raw_lower = raw_html_clean.lower()
 
+    # 1. ตรวจคำต้องห้าม (แสดงหน้าเว็บ vs ซ่อนในโค้ดหลังบ้าน)
     for label, kw_list in keyword_groups:
         vis_hits = [kw for kw in kw_list if match_keyword(visible_lower, kw)]
         if vis_hits:
+            sample_snippet = extract_snippet(visible_text, vis_hits[0], radius=55)
             findings.append(Finding(
-                site_id=site["id"], site_name=site["name"], category="SECURITY",
+                site_id=site["id"], site_name=site["name"],
+                category="SECURITY", issue_type=f"พบ{label} (หน้าเว็บ)",
                 severity="CRITICAL",
-                title=f"พบ{label}แสดงบนหน้าเว็บ",
-                detail=f"พบคำต้องห้ามบนเนื้อหาหน้าเว็บ: {', '.join(vis_hits[:6])}",
+                title=f"พบ{label}แสดงบนหน้าเว็บ ({', '.join(vis_hits[:4])})",
+                explanation="ตรวจพบคำที่ไม่เหมาะสมหรือเข้าข่ายถูกแทรกเนื้อหาแสดงให้ผู้ใช้งานทั่วไปมองเห็นโดยตรงบนหน้าเว็บ",
+                location_detail=f'ข้อความที่พบบนหน้าเว็บ: "{sample_snippet}"',
+                root_cause=f"ตรวจพบคำต้องห้ามตรงตามกฎความปลอดภัยจำนวน {len(vis_hits)} คำ: {', '.join(vis_hits[:8])}",
                 page_url=page_url, owner=owner,
-                action_tip="ตรวจสอบเนื้อหาหน้านี้อย่างเร่งด่วน หากเป็นการแทรกแซงจากผู้ไม่หวังดีให้ลบออกทันที",
+                action_tip="1) เปิดลิงก์ 'พบที่หน้า' แล้วกด Ctrl+F ค้นหาคำที่ระบุ 2) หากเป็นการถูกแทรกเนื้อหาให้ลบออกทันที 3) เปลี่ยนรหัสผ่านผู้ดูแลระบบและตรวจสอบไฟล์ที่ถูกแก้ไขล่าสุด",
             ))
         else:
             raw_hits = [kw for kw in kw_list if match_keyword(raw_lower, kw)]
             if raw_hits:
+                loc_tag, snippet = locate_hidden_keyword(soup, raw_hits[0], allowed_phrases)
                 findings.append(Finding(
-                    site_id=site["id"], site_name=site["name"], category="SECURITY",
+                    site_id=site["id"], site_name=site["name"],
+                    category="SECURITY", issue_type=f"พบ{label} (ซ่อนในโค้ด)",
                     severity="WARNING",
-                    title=f"พบ{label}ซ่อนในโค้ดหลังบ้าน",
-                    detail=f"ไม่แสดงบนหน้าเว็บปกติ แต่พบในโค้ด HTML/Script: {', '.join(raw_hits[:6])}",
+                    title=f"พบ{label}ซ่อนในโค้ดหลังบ้าน ({', '.join(raw_hits[:4])})",
+                    explanation="ไม่แสดงบนหน้าเว็บปกติ แต่พบคำต้องห้ามฝังอยู่ในโค้ด HTML/Script หลังบ้าน ซึ่งอาจเป็นโค้ดแฝง (SEO Spam) หรือข้อมูลตกค้าง",
+                    location_detail=f'{loc_tag} | บริบทในโค้ด: "{snippet}"',
+                    root_cause=f"พบคำต้องห้ามใน Source Code หลังบ้าน: {', '.join(raw_hits[:8])} (ไม่พบในเนื้อหาที่แสดงหน้าบ้าน)",
                     page_url=page_url, owner=owner,
-                    action_tip="เปิดดู Source Code (Ctrl+U) เพื่อตรวจหาและทำความสะอาดโค้ดแฝง",
+                    action_tip=f"1) เปิดหน้าเว็บแล้วกด Ctrl+U เพื่อดู Source Code 2) กด Ctrl+F ค้นหาคำว่า '{raw_hits[0]}' 3) หากเป็นโค้ดแฝงให้แจ้งฝ่าย IT ลบและตรวจสอบช่องโหว่ (หากเป็นคำปกติในระบบให้เพิ่มลง config/whitelist.yaml)",
                 ))
 
     # 2. ตรวจ Technical Error ที่หลุดมาหน้าเว็บ
     for pat in (sec_rules.get("technical_error_patterns") or []):
-        if re.search(pat, visible_text, re.I):
+        m = re.search(pat, visible_text, re.I)
+        if m:
+            matched_txt = m.group(0)
+            snippet = extract_snippet(visible_text, matched_txt, radius=60)
             findings.append(Finding(
-                site_id=site["id"], site_name=site["name"], category="AVAILABILITY",
+                site_id=site["id"], site_name=site["name"],
+                category="PAGE", issue_type="ข้อความ Error ระบบหลุดหน้าเว็บ",
                 severity="WARNING",
-                title="พบข้อความ Error ทางเทคนิคบนหน้าเว็บ",
-                detail=f"ตรวจพบรูปแบบข้อผิดพลาดระบบตรงกับแพตเทิร์น: {pat}",
+                title=f"พบข้อความ Error ทางเทคนิคบนหน้าเว็บ ({matched_txt[:40]})",
+                explanation="หน้าเว็บเปิดได้แต่แสดงข้อความผิดพลาดของโปรแกรมหรือฐานข้อมูลให้ประชาชนเห็น ซึ่งอาจทำให้ข้อมูลบางส่วนไม่แสดงผล",
+                location_detail=f'ข้อความที่พบบนหน้าเว็บ: "{snippet}"',
+                root_cause=f"ระบบแสดงข้อความผิดพลาดตรงกับแพตเทิร์น '{pat}' (ข้อความที่พบ: {matched_txt})",
                 page_url=page_url, owner=owner,
-                action_tip="แจ้งผู้ดูแลระบบตรวจสอบ Log และแก้ไขโค้ดหรือฐานข้อมูลของหน้านี้",
+                action_tip="1) เปิดหน้าเว็บดังกล่าวเพื่อดูตำแหน่งที่แสดง Error 2) แจ้งผู้ดูแลระบบตรวจสอบ Error Log และปิดการแสดง Debug Mode บนเซิร์ฟเวอร์จริง",
             ))
             break
 
@@ -299,18 +407,23 @@ def check_security_on_page(
     perm = sec_rules.get("permission_lock_patterns") or {}
     for body_kw in (perm.get("body_keywords") or []):
         if body_kw.lower() in visible_lower:
+            snippet = extract_snippet(visible_text, body_kw, radius=55)
             findings.append(Finding(
-                site_id=site["id"], site_name=site["name"], category="AVAILABILITY",
+                site_id=site["id"], site_name=site["name"],
+                category="PAGE", issue_type="ติดหน้าขอสิทธิ์เข้าถึง",
                 severity="WARNING",
                 title="หน้าเว็บติดหน้าขอสิทธิ์เข้าถึง (Permission Lock)",
-                detail=f"พบข้อความขอสิทธิ์: '{body_kw}'",
+                explanation="ประชาชนทั่วไปไม่สามารถเปิดดูข้อมูลหน้านี้ได้โดยตรง เพราะระบบบังคับให้ล็อกอินหรือขอสิทธิ์เข้าถึงก่อน",
+                location_detail=f'ข้อความที่พบบนหน้าเว็บ: "{snippet}"',
+                root_cause=f"ตรวจพบข้อความแจ้งเตือนสิทธิ์เข้าถึง: '{body_kw}'",
                 page_url=page_url, owner=owner,
-                action_tip="ตรวจสอบการตั้งค่าการแชร์เอกสาร/ระบบให้เป็นสาธารณะสำหรับประชาชน",
+                action_tip="1) ตรวจสอบการตั้งค่าการเผยแพร่หน้าเว็บหรือเอกสารที่ฝังอยู่ (Embed) 2) เปลี่ยนสิทธิ์เป็นสาธารณะ (ทุกคนที่มีลิงก์สามารถดูได้)",
             ))
             break
 
-    # 4. ตรวจลิงก์อันตราย / โดเมนต้องสงสัย / ลิงก์ซ่อนด้วย CSS
-    base_host = (urlparse(site["base_url"]).hostname or "").lower()
+    # 4. ตรวจลิงก์อันตราย / โดเมนต้องสงสัย / ลิงก์ซ่อนด้วย CSS / ลิงก์ล็อกอินภายนอก
+    base_hosts = host_variants(urlparse(site["base_url"]).hostname or "")
+    perm_hosts = {h.lower() for h in (perm.get("url_hosts") or [])}
     for a in soup.find_all("a", href=True):
         href = (a.get("href") or "").strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
@@ -321,37 +434,49 @@ def check_security_on_page(
             continue
         host = parsed.hostname.lower()
         path_lower = parsed.path.lower()
-        hidden = is_element_hidden(a, hidden_regexes)
+        anchor_text = describe_anchor(a)
+        hidden_why = find_hidden_reason(a, hidden_regexes)
 
         if any(path_lower.endswith(ext) for ext in dangerous_exts):
+            ext_found = Path(path_lower).suffix
             findings.append(Finding(
-                site_id=site["id"], site_name=site["name"], category="SECURITY",
+                site_id=site["id"], site_name=site["name"],
+                category="SECURITY", issue_type="ลิงก์ไฟล์อันตราย",
                 severity="CRITICAL",
-                title="พบลิงก์ดาวน์โหลดไฟล์อันตราย",
-                detail=f"ตรวจพบลิงก์ชี้ไปยังไฟล์ปฏิบัติการ/ติดตั้ง ({Path(path_lower).suffix})",
+                title=f"พบลิงก์ดาวน์โหลดไฟล์อันตราย ({ext_found})",
+                explanation="พบลิงก์ชี้ไปยังไฟล์โปรแกรมติดตั้งหรือสคริปต์ปฏิบัติการ ซึ่งอาจเป็นมัลแวร์หรือไฟล์ที่ถูกผู้ไม่หวังดีนำมาวางไว้",
+                location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}" | แท็ก: {describe_tag_location(a)}' + (f" | {hidden_why}" if hidden_why else ""),
+                root_cause=f"ลิงก์ปลายทางลงท้ายด้วยนามสกุลไฟล์ความเสี่ยงสูง ({ext_found})",
                 page_url=page_url, target_url=full_href, owner=owner,
-                action_tip="ลบลิงก์ไฟล์อันตรายนี้ออกจากระบบทันทีและตรวจสอบการเข้าถึงหลังบ้าน",
+                action_tip="1) ตรวจสอบลิงก์ดังกล่าวในระบบหลังบ้าน 2) หากไม่ได้เผยแพร่โดยหน่วยงานให้ลบลิงก์และไฟล์ออกจากเซิร์ฟเวอร์ทันที",
             ))
             continue
 
-        if host != base_host and host not in ignored_ext_domains:
+        if host not in base_hosts and host not in ignored_ext_domains:
             if any(rx.search(host) for rx in suspicious_domain_rxs):
                 findings.append(Finding(
-                    site_id=site["id"], site_name=site["name"], category="SECURITY",
-                    severity="WARNING" if hidden else "CRITICAL",
-                    title="พบลิงก์ชี้ไปโดเมนต้องสงสัย/ลิงก์ย่อ" + (" (ซ่อนหลังบ้าน)" if hidden else ""),
-                    detail=f"โดเมนปลายทาง '{host}' ตรงกับกฎโดเมนความเสี่ยงสูง | ข้อความลิงก์: '{a.get_text(' ', strip=True)[:60]}'",
+                    site_id=site["id"], site_name=site["name"],
+                    category="SECURITY",
+                    issue_type="ลิงก์โดเมนต้องสงสัย (ซ่อนหลังบ้าน)" if hidden_why else "ลิงก์โดเมนต้องสงสัย/ลิงก์ย่อ",
+                    severity="WARNING" if hidden_why else "CRITICAL",
+                    title=f"พบลิงก์ชี้ไปโดเมนต้องสงสัย '{host}'" + (" (ซ่อนในโค้ด)" if hidden_why else ""),
+                    explanation="พบลิงก์ที่ชี้ไปยังโดเมนภายนอกความเสี่ยงสูงหรือบริการย่อลิงก์ที่ปกปิดปลายทางจริง ซึ่งเสี่ยงต่อการพาผู้ใช้ไปเว็บไม่พึงประสงค์",
+                    location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}" | แท็ก: {describe_tag_location(a)}' + (f" | {hidden_why}" if hidden_why else ""),
+                    root_cause=f"โดเมนปลายทาง '{host}' ตรงกับกฎตรวจจับโดเมนความเสี่ยงสูง/ลิงก์ย่อ",
                     page_url=page_url, target_url=full_href, owner=owner,
-                    action_tip="ตรวจสอบปลายทางของลิงก์นี้ หากไม่ใช่ลิงก์ราชการให้ลบออกทันที",
+                    action_tip="1) ตรวจสอบลิงก์ในหน้าต้นทาง (หากซ่อนให้กด Ctrl+U ค้นหาชื่อโดเมน) 2) หากเป็นลิงก์ราชการจริงให้เปลี่ยนเป็น URL เต็มแทนลิงก์ย่อ 3) หากไม่ใช่ให้ลบทิ้งทันที",
                 ))
-            elif host in {h.lower() for h in (perm.get("url_hosts") or [])}:
+            elif host in perm_hosts:
                 findings.append(Finding(
-                    site_id=site["id"], site_name=site["name"], category="AVAILABILITY",
+                    site_id=site["id"], site_name=site["name"],
+                    category="PAGE", issue_type="ลิงก์ติดหน้าล็อกอินภายนอก",
                     severity="WARNING",
-                    title="พบลิงก์ชี้ไปยังหน้าล็อกอินภายนอก",
-                    detail=f"ลิงก์ชี้ไปยัง '{host}' ซึ่งอาจทำให้ประชาชนเปิดดูข้อมูลไม่ได้",
+                    title=f"พบลิงก์ชี้ไปยังหน้าล็อกอิน ({host})",
+                    explanation="ลิงก์นี้พาผู้ใช้งานไปยังหน้าล็อกอินของระบบภายนอก ทำให้ประชาชนทั่วไปเปิดดูเนื้อหาไม่ได้",
+                    location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}"',
+                    root_cause=f"ลิงก์ปลายทางชี้ไปยังโดเมนยืนยันตัวตน '{host}' โดยตรง",
                     page_url=page_url, target_url=full_href, owner=owner,
-                    action_tip="เปลี่ยนเป็นลิงก์สาธารณะหรืออัปโหลดเอกสารขึ้นเว็บไซต์หน่วยงานโดยตรง",
+                    action_tip="1) แก้ไขลิงก์ที่ปุ่มดังกล่าวให้เป็นลิงก์สาธารณะ 2) หรือดาวน์โหลดเอกสารมาอัปโหลดขึ้นเว็บไซต์หน่วยงานโดยตรง",
                 ))
 
     return findings
@@ -362,6 +487,7 @@ def check_file_integrity(
     site: Dict[str, Any],
     file_url: str,
     source_page_url: str,
+    anchor_text: str,
     global_cfg: Dict[str, Any],
     sec_rules: Dict[str, Any],
 ) -> Tuple[bool, Optional[Finding]]:
@@ -370,6 +496,7 @@ def check_file_integrity(
     max_retries = int(global_cfg.get("max_retries", 3))
     backoff = float(global_cfg.get("retry_backoff_sec", 2))
     oversized_mb = float(global_cfg.get("oversized_file_mb", 50.0))
+    loc_str = f'ข้อความบนลิงก์ดาวน์โหลด: "{anchor_text}"'
 
     resp, _, err = request_with_retry(
         session, file_url, timeout, max_retries, backoff,
@@ -377,53 +504,78 @@ def check_file_integrity(
     )
     if resp is None:
         return False, Finding(
-            site_id=site["id"], site_name=site["name"], category="FILE",
-            severity="CRITICAL", title="เชื่อมต่อไฟล์ดาวน์โหลดไม่ได้",
-            detail=f"ไม่สามารถดึงไฟล์ได้ ({err[:140]})",
+            site_id=site["id"], site_name=site["name"],
+            category="FILE", issue_type="เชื่อมต่อไฟล์ไม่ได้",
+            severity="CRITICAL",
+            title="ไม่สามารถเชื่อมต่อไฟล์ดาวน์โหลดได้",
+            explanation="ผู้ใช้งานกดดาวน์โหลดไฟล์นี้ไม่ได้ เนื่องจากเซิร์ฟเวอร์ไม่ตอบสนองหรือการเชื่อมต่อขาดหาย",
+            location_detail=loc_str,
+            root_cause=f"เชื่อมต่อไฟล์ไม่สำเร็จหลังลองซ้ำ {max_retries} ครั้ง ({err[:160]})",
             page_url=source_page_url, target_url=file_url, owner=owner,
-            action_tip="เปิดหน้าต้นทางเพื่อตรวจสอบลิงก์ไฟล์และอัปโหลดใหม่หากไฟล์เสีย",
+            action_tip="1) เปิดหน้า 'พบที่หน้า' แล้วทดสอบคลิกลิงก์ไฟล์ดังกล่าว 2) ตรวจสอบว่าเซิร์ฟเวอร์เก็บไฟล์ยังทำงานปกติหรือไม่ 3) อัปโหลดไฟล์ใหม่หากไฟล์ปลายทางเข้าไม่ได้",
         )
 
     try:
         if resp.status_code >= 400:
+            code_hint = {
+                404: "ไม่พบไฟล์ในระบบ (ไฟล์อาจถูกลบ ย้ายโฟลเดอร์ หรือพิมพ์ชื่อลิงก์ผิด)",
+                403: "ระบบปฏิเสธสิทธิ์การเข้าถึงไฟล์ (Forbidden)",
+                500: "เซิร์ฟเวอร์เกิดข้อผิดพลาดภายในขณะดึงไฟล์",
+            }.get(resp.status_code, f"เซิร์ฟเวอร์ตอบกลับรหัสข้อผิดพลาด HTTP {resp.status_code}")
             return False, Finding(
-                site_id=site["id"], site_name=site["name"], category="FILE",
-                severity="CRITICAL", title=f"ไฟล์ดาวน์โหลดเสีย (HTTP {resp.status_code})",
-                detail=f"เซิร์ฟเวอร์ตอบกลับรหัส {resp.status_code} เมื่อพยายามดาวน์โหลดไฟล์",
+                site_id=site["id"], site_name=site["name"],
+                category="FILE", issue_type=f"ลิงก์ไฟล์เสีย (HTTP {resp.status_code})",
+                severity="CRITICAL",
+                title=f"ไฟล์ดาวน์โหลดเสีย เปิดไม่ได้ (HTTP {resp.status_code})",
+                explanation="ลิงก์เอกสารบนหน้าเว็บไม่สามารถดาวน์โหลดได้จริง เมื่อกดเข้าไปจะพบหน้า Error",
+                location_detail=loc_str,
+                root_cause=f"HTTP {resp.status_code} — {code_hint}",
                 page_url=source_page_url, target_url=file_url, owner=owner,
-                action_tip="ตรวจสอบว่าไฟล์ถูกลบหรือย้ายที่อยู่หรือไม่ แล้วอัปเดตลิงก์ในระบบหลังบ้าน",
+                action_tip="1) เปิดหน้าต้นทางในระบบจัดการเนื้อหา (CMS) 2) มองหาลิงก์ตามข้อความที่ระบุ 3) อัปโหลดไฟล์เอกสารใหม่และอัปเดตลิงก์ หรือลบลิงก์หากยกเลิกเอกสารแล้ว",
             )
 
         final_host = (urlparse(resp.url).hostname or "").lower()
         perm_hosts = {h.lower() for h in ((sec_rules.get("permission_lock_patterns") or {}).get("url_hosts") or [])}
         if final_host in perm_hosts:
             return False, Finding(
-                site_id=site["id"], site_name=site["name"], category="FILE",
-                severity="WARNING", title="ลิงก์ไฟล์ติดหน้าล็อกอินขอสิทธิ์",
-                detail=f"ลิงก์ถูกส่งต่อไปยังหน้ายืนยันตัวตน ({final_host})",
+                site_id=site["id"], site_name=site["name"],
+                category="FILE", issue_type="ไฟล์ติดหน้าล็อกอินขอสิทธิ์",
+                severity="WARNING",
+                title="ลิงก์ไฟล์ติดหน้าขอสิทธิ์ (ต้องล็อกอินก่อนเปิด)",
+                explanation="ลิงก์เอกสารนี้ถูกตั้งค่าเป็นส่วนตัว เมื่อประชาชนคลิกจะถูกดีดไปหน้าให้ล็อกอินหรือขอสิทธิ์เข้าถึง",
+                location_detail=loc_str,
+                root_cause=f"ระบบส่งต่อ (Redirect) ไปยังหน้าล็อกอินภายนอก: {resp.url}",
                 page_url=source_page_url, target_url=file_url, owner=owner,
-                action_tip="ตั้งค่าสิทธิ์แชร์ไฟล์เป็น 'ทุกคนที่มีลิงก์สามารถดูได้'",
+                action_tip="1) เปิดไฟล์ต้นทาง (เช่น Google Drive / OneDrive) 2) กดแชร์แล้วเปลี่ยนสิทธิ์เป็น 'ทุกคนที่มีลิงก์สามารถดูได้' 3) ทดสอบเปิดในโหมดไม่ระบุตัวตน (Incognito)",
             )
 
         cl = resp.headers.get("Content-Length")
         declared_bytes = int(cl) if (cl and cl.isdigit()) else None
         if declared_bytes == 0:
             return False, Finding(
-                site_id=site["id"], site_name=site["name"], category="FILE",
-                severity="CRITICAL", title="ไฟล์เอกสารว่างเปล่า (0 ไบต์)",
-                detail="ขนาดไฟล์เป็น 0 ไบต์ ไม่มีเนื้อหาเอกสาร",
+                site_id=site["id"], site_name=site["name"],
+                category="FILE", issue_type="ไฟล์ว่างเปล่า (0 ไบต์)",
+                severity="CRITICAL",
+                title="ไฟล์เอกสารว่างเปล่า ไม่มีข้อมูล (0 ไบต์)",
+                explanation="ไฟล์อยู่บนเซิร์ฟเวอร์แต่มีขนาด 0 ไบต์ ทำให้ดาวน์โหลดแล้วเปิดอ่านไม่ได้",
+                location_detail=loc_str,
+                root_cause="HTTP Header ระบุ Content-Length: 0 (ไฟล์อาจอัปโหลดไม่สมบูรณ์)",
                 page_url=source_page_url, target_url=file_url, owner=owner,
-                action_tip="อัปโหลดไฟล์เอกสารฉบับสมบูรณ์แทนไฟล์เดิม",
+                action_tip="1) ตรวจสอบไฟล์ต้นฉบับในเครื่อง 2) อัปโหลดไฟล์ฉบับสมบูรณ์ทับไฟล์เดิมบนเว็บไซต์",
             )
 
         if declared_bytes and declared_bytes > oversized_mb * 1024 * 1024:
             size_mb = declared_bytes / (1024 * 1024)
             return True, Finding(
-                site_id=site["id"], site_name=site["name"], category="FILE",
-                severity="WARNING", title=f"ไฟล์ขนาดใหญ่เกินเกณฑ์ ({size_mb:.1f} MB)",
-                detail=f"ขนาดไฟล์เกินเกณฑ์มาตรฐาน {oversized_mb:.0f} MB อาจทำให้ประชาชนโหลดช้า",
+                site_id=site["id"], site_name=site["name"],
+                category="FILE", issue_type="ไฟล์ขนาดใหญ่เกินเกณฑ์",
+                severity="WARNING",
+                title=f"ไฟล์เอกสารมีขนาดใหญ่เกินเกณฑ์ ({size_mb:.1f} MB)",
+                explanation="ไฟล์ยังเปิดใช้งานได้ปกติ แต่มีขนาดใหญ่เกินมาตรฐาน ทำให้ประชาชนที่ใช้งานผ่านมือถือดาวน์โหลดช้าหรือค้าง",
+                location_detail=loc_str,
+                root_cause=f"ขนาดไฟล์จริง {size_mb:.1f} MB สูงกว่าเกณฑ์มาตรฐานที่ตั้งไว้ ({oversized_mb:.0f} MB)",
                 page_url=source_page_url, target_url=file_url, owner=owner,
-                action_tip="บีบอัดขนาดไฟล์ PDF/เอกสารก่อนเผยแพร่บนเว็บไซต์",
+                action_tip="1) บีบอัดขนาดไฟล์ PDF หรือลดความละเอียดภาพในเอกสาร 2) อัปโหลดไฟล์ที่บีบอัดแล้วแทนที่ไฟล์เดิม",
             )
 
         ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -440,50 +592,72 @@ def check_file_integrity(
 
         if not buf:
             return False, Finding(
-                site_id=site["id"], site_name=site["name"], category="FILE",
-                severity="CRITICAL", title="ไฟล์เอกสารว่างเปล่า (ไม่ได้รับข้อมูล)",
-                detail="ดาวน์โหลดไฟล์ไม่ได้รับข้อมูลกลับมา",
+                site_id=site["id"], site_name=site["name"],
+                category="FILE", issue_type="ไฟล์ว่างเปล่า",
+                severity="CRITICAL",
+                title="ไฟล์เอกสารว่างเปล่า (ไม่ได้รับข้อมูล)",
+                explanation="เซิร์ฟเวอร์ตอบกลับสำเร็จแต่ไม่ส่งเนื้อหาไฟล์กลับมา ทำให้ไม่สามารถเปิดอ่านได้",
+                location_detail=loc_str,
+                root_cause=f"ขนาดข้อมูลที่ดาวน์โหลดได้คือ 0 ไบต์ (Content-Type: {ctype or '-'})",
                 page_url=source_page_url, target_url=file_url, owner=owner,
-                action_tip="ตรวจสอบไฟล์ต้นทางและอัปโหลดใหม่",
+                action_tip="ตรวจสอบไฟล์ต้นทางบนเซิร์ฟเวอร์แล้วอัปโหลดไฟล์ใหม่แทน",
             )
 
-        head = bytes(buf[:512]).lstrip().lower()
+        head = bytes(buf[:1024]).lstrip().lower()
         if is_pdf:
-            if b"%pdf" not in head[:1024]:
+            if b"%pdf" not in head:
+                is_html = b"<html" in head or b"<!doctype html" in head
                 return False, Finding(
-                    site_id=site["id"], site_name=site["name"], category="FILE",
-                    severity="CRITICAL", title="ไฟล์ PDF เสียหาย (ไม่ใช่โครงสร้าง PDF จริง)",
-                    detail="ส่วนหัวไฟล์ไม่ใช่ %PDF (อาจถูกแทนที่ด้วยหน้า Error HTML)",
+                    site_id=site["id"], site_name=site["name"],
+                    category="FILE", issue_type="ไฟล์ PDF เสียหาย",
+                    severity="CRITICAL",
+                    title="ไฟล์ PDF เสียหาย (โครงสร้างไม่ใช่ไฟล์ PDF จริง)",
+                    explanation="ลิงก์ลงท้ายด้วย .pdf แต่ข้อมูลที่ส่งกลับมาไม่ใช่ไฟล์ PDF ทำให้เปิดอ่านเอกสารไม่ได้",
+                    location_detail=loc_str,
+                    root_cause=f"ส่วนหัวไฟล์ไม่มีรหัสมาตรฐาน %PDF (Content-Type: {ctype or '-'}" + (" — คาดว่าถูกส่งกลับมาเป็นหน้า HTML Error/Login" if is_html else "") + ")",
                     page_url=source_page_url, target_url=file_url, owner=owner,
-                    action_tip="เปิดทดสอบไฟล์ต้นฉบับแล้วอัปโหลดไฟล์ PDF ที่สมบูรณ์ขึ้นเว็บใหม่",
+                    action_tip="1) ลองเปิดลิงก์ไฟล์โดยตรงเพื่อดูว่าเด้งไปหน้า Error หรือไม่ 2) ส่งออกไฟล์ต้นฉบับเป็น PDF ใหม่แล้วอัปโหลดขึ้นเว็บแทน",
                 )
             if HAS_PYPDF and len(buf) < 10 * 1024 * 1024:
                 try:
                     reader = PdfReader(io.BytesIO(bytes(buf)), strict=False)
                     if not reader.is_encrypted and len(reader.pages) < 1:
                         return False, Finding(
-                            site_id=site["id"], site_name=site["name"], category="FILE",
-                            severity="CRITICAL", title="ไฟล์ PDF ไม่มีหน้าเอกสาร (0 หน้า)",
-                            detail="เปิดโครงสร้างไฟล์ได้แต่ไม่พบหน้าเอกสารภายใน",
+                            site_id=site["id"], site_name=site["name"],
+                            category="FILE", issue_type="ไฟล์ PDF ไม่มีหน้าเอกสาร",
+                            severity="CRITICAL",
+                            title="ไฟล์ PDF ไม่มีหน้าเอกสาร (0 หน้า)",
+                            explanation="ดาวน์โหลดไฟล์ได้แต่ข้างในไม่มีหน้าเอกสารใด ๆ",
+                            location_detail=loc_str,
+                            root_cause="ตรวจสอบโครงสร้างด้วย pypdf พบจำนวนหน้าเอกสารเท่ากับ 0",
                             page_url=source_page_url, target_url=file_url, owner=owner,
-                            action_tip="บันทึกไฟล์ PDF ใหม่จากต้นฉบับแล้วอัปโหลดแทน",
+                            action_tip="บันทึกไฟล์ PDF ใหม่จากเอกสารต้นฉบับแล้วอัปโหลดแทนไฟล์เดิม",
                         )
                 except Exception as exc:
                     return False, Finding(
-                        site_id=site["id"], site_name=site["name"], category="FILE",
-                        severity="CRITICAL", title="ไฟล์ PDF เสียหายเปิดอ่านไม่ได้",
-                        detail=f"pypdf ไม่สามารถอ่านโครงสร้างไฟล์ได้ ({str(exc)[:100]})",
+                        site_id=site["id"], site_name=site["name"],
+                        category="FILE", issue_type="ไฟล์ PDF เสียหายเปิดอ่านไม่ได้",
+                        severity="CRITICAL",
+                        title="ไฟล์ PDF เสียหาย เปิดอ่านไม่ได้",
+                        explanation="โครงสร้างภายในของไฟล์ PDF ชำรุด ทำให้โปรแกรมอ่านเอกสารเปิดไม่ได้",
+                        location_detail=loc_str,
+                        root_cause=f"ตัวอ่าน PDF แจ้งข้อผิดพลาด: {str(exc)[:140]}",
                         page_url=source_page_url, target_url=file_url, owner=owner,
-                        action_tip="ส่งออกเอกสารเป็น PDF ใหม่แล้วอัปโหลดแทน",
+                        action_tip="เปิดเช็กไฟล์ต้นฉบับแล้ว Save As / Export เป็น PDF ใหม่อีกครั้ง จากนั้นอัปโหลดแทน",
                     )
 
         if path_lower.endswith((".docx", ".xlsx", ".pptx", ".zip")) and not bytes(buf[:4]).startswith(b"PK"):
+            ext = Path(path_lower).suffix.upper()
             return False, Finding(
-                site_id=site["id"], site_name=site["name"], category="FILE",
-                severity="CRITICAL", title=f"ไฟล์ {Path(path_lower).suffix.upper()} เสียหาย",
-                detail="โครงสร้างหัวไฟล์ไม่ถูกต้อง (ไม่ใช่ไฟล์บีบอัดมาตรฐาน PK)",
+                site_id=site["id"], site_name=site["name"],
+                category="FILE", issue_type=f"ไฟล์ {ext} เสียหาย",
+                severity="CRITICAL",
+                title=f"ไฟล์ {ext} เสียหาย เปิดไม่ได้",
+                explanation=f"ข้อมูลที่ดาวน์โหลดได้ไม่ตรงกับโครงสร้างไฟล์ {ext} มาตรฐาน (อาจเป็นหน้า Error หรือไฟล์อัปโหลดไม่สมบูรณ์)",
+                location_detail=loc_str,
+                root_cause=f"ส่วนหัวไฟล์ไม่ขึ้นต้นด้วยรหัส PK (Content-Type: {ctype or '-'})",
                 page_url=source_page_url, target_url=file_url, owner=owner,
-                action_tip="ตรวจสอบไฟล์ต้นฉบับแล้วอัปโหลดขึ้นเว็บใหม่",
+                action_tip="ทดสอบเปิดไฟล์ต้นฉบับในเครื่องแล้วอัปโหลดขึ้นเว็บไซต์ใหม่",
             )
 
         return True, None
@@ -499,7 +673,7 @@ def check_cloaking(
 ) -> List[Finding]:
     findings: List[Finding] = []
     base_url = site["base_url"]
-    base_host = (urlparse(base_url).hostname or "").lower()
+    base_hosts = host_variants(urlparse(base_url).hostname or "")
     timeout = int(global_cfg.get("request_timeout_sec", 15))
     uas = global_cfg.get("user_agents") or {}
     allowed_phrases = whitelist.get("allowed_context_phrases") or []
@@ -517,27 +691,35 @@ def check_cloaking(
         try:
             resp = requests.get(base_url, headers=headers, timeout=timeout, allow_redirects=True)
             final_host = (urlparse(resp.url).hostname or "").lower()
-            if final_host and not (final_host == base_host or final_host.endswith("." + base_host)):
+            if final_host and final_host not in base_hosts and not any(final_host.endswith("." + h) for h in base_hosts):
                 findings.append(Finding(
-                    site_id=site["id"], site_name=site["name"], category="CLOAKING",
+                    site_id=site["id"], site_name=site["name"],
+                    category="SECURITY", issue_type="Cloaking / Redirect ผิดปกติ",
                     severity="CRITICAL",
-                    title=f"ตรวจพบการ Redirect ผิดปกติเมื่อเข้าผ่าน {probe_name}",
-                    detail=f"ปลายทางถูกดีดออกนอกโดเมนไปยัง: {resp.url}",
+                    title=f"ตรวจพบการดีดออกนอกโดเมนเมื่อเข้าผ่าน {probe_name}",
+                    explanation="เมื่อจำลองการเข้าเว็บจาก Google หรือมือถือ ระบบถูกส่งต่อออกไปยังเว็บไซต์อื่น ซึ่งเข้าข่ายถูกฝังสคริปต์ Redirect แฝง",
+                    location_detail=f"โหมดจำลองการเข้าถึง: {probe_name}",
+                    root_cause=f"โดเมนปลายทางเปลี่ยนจาก {urlparse(base_url).hostname} ไปยัง {final_host}",
                     page_url=base_url, target_url=resp.url, owner=site.get("owner_default", "IT_INFRA"),
-                    action_tip="ตรวจสอบไฟล์ .htaccess, nginx config หรือสคริปต์แฝงที่ดัก User-Agent/Referer ด่วน",
+                    action_tip="ตรวจสอบไฟล์ .htaccess, nginx config และไฟล์ index.php ของเซิร์ฟเวอร์เพื่อตรวจหาสคริปต์ดัก User-Agent/Referer ด่วน",
                 ))
                 continue
 
-            cleaned_lower = strip_allowed_phrases(resp.text, allowed_phrases).lower()
+            cleaned_text = strip_allowed_phrases(resp.text, allowed_phrases)
+            cleaned_lower = cleaned_text.lower()
             hits = [kw for kw in gambling_kws if match_keyword(cleaned_lower, kw)]
             if hits:
+                snippet = extract_snippet(cleaned_text, hits[0], radius=50)
                 findings.append(Finding(
-                    site_id=site["id"], site_name=site["name"], category="CLOAKING",
+                    site_id=site["id"], site_name=site["name"],
+                    category="SECURITY", issue_type="สงสัย Cloaking เว็บพนัน",
                     severity="CRITICAL",
-                    title=f"สงสัย Cloaking เว็บพนันเมื่อเข้าผ่าน {probe_name}",
-                    detail=f"พบคำต้องห้ามเว็บพนันในผลตอบกลับของ {probe_name}: {', '.join(hits[:6])}",
+                    title=f"สงสัยการแฝงหน้าเว็บพนันเฉพาะ {probe_name} ({', '.join(hits[:4])})",
+                    explanation="เมื่อจำลองเป็นบอทค้นหาหรือผู้ใช้จาก Google ระบบตอบกลับเนื้อหาที่มีคำต้องห้ามเว็บพนัน (การซ่อนหน้าแฮ็กแบบ Cloaking)",
+                    location_detail=f'โหมดจำลอง: {probe_name} | บริบทที่พบ: "{snippet}"',
+                    root_cause=f"พบคำต้องห้ามเว็บพนันในผลตอบกลับของ {probe_name}: {', '.join(hits[:6])}",
                     page_url=base_url, owner=site.get("owner_default", "IT_INFRA"),
-                    action_tip="ตรวจสอบเซิร์ฟเวอร์และโค้ด PHP/CMS ว่ามีการแฝงสคริปต์แสดงหน้าพนันเฉพาะบอท Google หรือไม่",
+                    action_tip="แจ้งฝ่ายความมั่นคงปลอดภัยและผู้ดูแลเซิร์ฟเวอร์ตรวจสอบไฟล์ระบบ CMS/PHP ที่ถูกดัดแปลงโดยด่วน",
                 ))
         except Exception:
             pass
@@ -553,138 +735,148 @@ def check_sitemap(
     findings: List[Finding] = []
     parsed = urlparse(site["base_url"])
     sitemap_url = f"{parsed.scheme}://{parsed.netloc}/sitemap.xml"
-    base_host = (parsed.hostname or "").lower()
+    base_hosts = host_variants(parsed.hostname or "")
     gambling_kws = sec_rules.get("gambling_keywords") or []
 
     try:
         resp = session.get(sitemap_url, timeout=timeout, allow_redirects=True)
         if resp.status_code == 200 and "<loc>" in resp.text.lower():
-            root = ET.fromstring(resp.text[:1024 * 1024].encode("utf-8", errors="ignore"))
+            root = ET.fromstring(resp.text[:2 * 1024 * 1024].encode("utf-8", errors="ignore"))
             bad_urls = []
             for el in root.iter():
                 if el.tag.lower().endswith("loc") and el.text:
                     u = el.text.strip()
                     u_host = (urlparse(u).hostname or "").lower()
-                    if u_host and u_host != base_host and not u_host.endswith("." + base_host):
+                    if u_host and u_host not in base_hosts and not any(u_host.endswith("." + h) for h in base_hosts):
                         if any(match_keyword(unquote(u).lower(), kw) for kw in gambling_kws):
                             bad_urls.append(u)
             if bad_urls:
                 findings.append(Finding(
-                    site_id=site["id"], site_name=site["name"], category="SECURITY",
+                    site_id=site["id"], site_name=site["name"],
+                    category="SECURITY", issue_type="ลิงก์ต้องสงสัยใน Sitemap",
                     severity="WARNING",
-                    title="พบลิงก์ต้องสงสัยแทรกในไฟล์ sitemap.xml",
-                    detail=f"พบลิงก์ภายนอกต้องสงสัย {len(bad_urls)} รายการ ตัวอย่าง: {bad_urls[0]}",
+                    title=f"พบลิงก์ต้องสงสัยแทรกในไฟล์ sitemap.xml ({len(bad_urls)} รายการ)",
+                    explanation="ไฟล์แผนผังเว็บไซต์ (sitemap.xml) มีลิงก์แปลกปลอมแทรกอยู่ อาจทำให้ Google นำหน้าสแปมไปแสดงในผลการค้นหา",
+                    location_detail=f"ไฟล์แผนผังเว็บ: {sitemap_url}",
+                    root_cause=f"พบ URL ภายนอกที่มีคำต้องห้ามจำนวน {len(bad_urls)} รายการ ตัวอย่างแรก: {bad_urls[0]}",
                     page_url=sitemap_url, target_url=bad_urls[0], owner=site.get("owner_default", "IT_INFRA"),
-                    action_tip="แจ้งฝ่ายไอทีตรวจสอบและสร้างไฟล์ sitemap.xml ใหม่",
+                    action_tip="1) เปิดตรวจไฟล์ sitemap.xml บนเซิร์ฟเวอร์ 2) ลบลิงก์แปลกปลอมและสร้าง Sitemap ใหม่ 3) ตรวจสอบสิทธิ์การเขียนไฟล์บนเซิร์ฟเวอร์",
                 ))
     except Exception:
         pass
     return findings
 
 
-def scan_site(
+def fetch_and_inspect_page(
+    session: requests.Session,
     site: Dict[str, Any],
+    url: str,
+    depth: int,
+    parent_url: str,
+    anchor_text: str,
+    base_norm: str,
+    allowed_hosts: Set[str],
     global_cfg: Dict[str, Any],
     sec_rules: Dict[str, Any],
     whitelist: Dict[str, Any],
-) -> SiteResult:
-    result = SiteResult(site_id=site["id"], site_name=site["name"], base_url=site["base_url"])
-    crawl_cfg = site.get("crawl") or {}
-    max_pages = int(crawl_cfg.get("max_pages", 100))
-    max_depth = int(crawl_cfg.get("max_depth", 3))
-    max_workers = int(global_cfg.get("max_workers", 8))
+) -> Dict[str, Any]:
     timeout = int(global_cfg.get("request_timeout_sec", 15))
     max_retries = int(global_cfg.get("max_retries", 3))
     backoff = float(global_cfg.get("retry_backoff_sec", 2))
     slow_sec = float(global_cfg.get("slow_page_threshold_sec", 8.0))
     owner = site.get("owner_default", "IT_INFRA")
 
-    desktop_ua = (global_cfg.get("user_agents") or {}).get("desktop", "DOH-DQ-Monitor/1.0")
-    session = create_session(desktop_ua, max_workers=max_workers)
-    ignored_urls = {normalize_url(u) for u in (whitelist.get("ignored_urls") or [])}
+    out: Dict[str, Any] = {
+        "url": url,
+        "depth": depth,
+        "ok": False,
+        "elapsed": None,
+        "landing_text": "",
+        "findings": [],
+        "child_pages": [],      # List[Tuple[str, str]] -> (next_url, anchor_text)
+        "child_files": [],      # List[Tuple[str, str]] -> (file_url, anchor_text)
+        "final_host": "",
+    }
 
-    # 1. ตรวจ SSL
-    if crawl_cfg.get("check_ssl", True):
-        days_left = check_ssl_days_left(site["base_url"])
-        result.ssl_days_left = days_left
-        warn_days = int(sec_rules.get("ssl_warning_days", 30))
-        if days_left is not None and days_left <= warn_days:
-            result.findings.append(Finding(
-                site_id=site["id"], site_name=site["name"], category="SSL",
-                severity="CRITICAL" if days_left <= 7 else "WARNING",
-                title=f"ใบรับรอง SSL ใกล้หมดอายุ (เหลือ {days_left} วัน)",
-                detail=f"ใบรับรอง HTTPS ของ {site['base_url']} จะหมดอายุในอีก {days_left} วัน",
-                page_url=site["base_url"], owner="IT_INFRA",
-                action_tip="แจ้งทีมโครงสร้างพื้นฐานต่ออายุใบรับรอง SSL ก่อนวันหมดอายุ",
-            ))
+    resp, elapsed, err = request_with_retry(
+        session, url, timeout, max_retries, backoff,
+        headers={"Referer": parent_url} if parent_url else None,
+    )
+    if resp is None:
+        loc_info = f'คลิกมาจากปุ่ม/ลิงก์: "{anchor_text}"' if parent_url else "หน้าแรกหลักของเว็บไซต์ (Base URL)"
+        out["findings"].append(Finding(
+            site_id=site["id"], site_name=site["name"],
+            category="PAGE", issue_type="เชื่อมต่อหน้าเว็บไม่ได้",
+            severity="CRITICAL",
+            title="ไม่สามารถเชื่อมต่อหน้าเว็บได้",
+            explanation="ผู้ใช้งานไม่สามารถเปิดหน้าเว็บนี้ได้ เนื่องจากเซิร์ฟเวอร์ไม่ตอบสนองหรือหมดเวลาการเชื่อมต่อ",
+            location_detail=loc_info,
+            root_cause=f"เชื่อมต่อไม่สำเร็จหลังลองซ้ำ {max_retries} ครั้ง ({err[:160]})",
+            page_url=parent_url or url,
+            target_url=url if parent_url else "",
+            owner=owner,
+            action_tip="1) ลองเปิดลิงก์ด้วยเบราว์เซอร์เพื่อยืนยันอาการ 2) ตรวจสอบสถานะเซิร์ฟเวอร์ ไฟร์วอลล์ หรือชื่อโดเมนของหน้านี้",
+        ))
+        return out
 
-    # 2. กวาดหน้าเว็บแบบ BFS ตาม max_depth และ max_pages
-    base_norm = normalize_url(site["base_url"])
-    base_host = (urlparse(base_norm).hostname or "").lower()
-    queue = deque([(base_norm, 0, "")])
-    visited: Set[str] = {base_norm}
-    discovered_files: Dict[str, str] = {}   # file_url -> source_page_url
-    response_times: List[float] = []
-    landing_text = ""
+    try:
+        out["elapsed"] = elapsed
+        out["final_host"] = (urlparse(resp.url).hostname or "").lower()
 
-    print(f"[{site['id']}] เริ่มสแกน {site['base_url']} (สูงสุด {max_pages} หน้า, ลึก {max_depth})", flush=True)
-
-    while queue and result.pages_scanned < max_pages:
-        url, depth, parent_url = queue.popleft()
-        if url in ignored_urls:
-            continue
-
-        resp, elapsed, err = request_with_retry(
-            session, url, timeout, max_retries, backoff,
-            headers={"Referer": parent_url} if parent_url else None,
-        )
-        result.pages_scanned += 1
-
-        if resp is None:
-            result.findings.append(Finding(
-                site_id=site["id"], site_name=site["name"], category="AVAILABILITY",
-                severity="CRITICAL", title="ไม่สามารถเชื่อมต่อหน้าเว็บได้",
-                detail=f"เชื่อมต่อล้มเหลวหลังลองซ้ำ {max_retries} ครั้ง ({err[:140]})",
-                page_url=url, owner=owner,
-                action_tip="ตรวจสอบสถานะเซิร์ฟเวอร์ ไฟร์วอลล์ หรือเส้นทางเครือข่ายของหน้านี้",
-            ))
-            continue
-
-        response_times.append(elapsed)
         if resp.status_code >= 400:
-            result.findings.append(Finding(
-                site_id=site["id"], site_name=site["name"], category="AVAILABILITY",
+            code_desc = {
+                404: "ไม่พบหน้าเว็บนี้ในระบบ (Page Not Found)",
+                403: "ไม่มีสิทธิ์เข้าถึงหน้าเว็บนี้ (Forbidden)",
+                500: "เซิร์ฟเวอร์เกิดข้อผิดพลาดภายใน (Internal Server Error)",
+                502: "เซิร์ฟเวอร์ปลายทางส่งข้อมูลผิดพลาด (Bad Gateway)",
+                503: "ระบบไม่พร้อมให้บริการชั่วคราว (Service Unavailable)",
+            }.get(resp.status_code, f"เซิร์ฟเวอร์ตอบกลับรหัสข้อผิดพลาด HTTP {resp.status_code}")
+            loc_info = f'คลิกมาจากปุ่ม/ลิงก์: "{anchor_text}"' if parent_url else "หน้าแรกหลักของเว็บไซต์ (Base URL)"
+            out["findings"].append(Finding(
+                site_id=site["id"], site_name=site["name"],
+                category="PAGE", issue_type=f"ลิงก์หน้าเว็บเสีย (HTTP {resp.status_code})",
                 severity="CRITICAL" if url == base_norm or resp.status_code >= 500 else "WARNING",
-                title=f"ลิงก์หน้าเว็บเสีย (HTTP {resp.status_code})",
-                detail=f"เปิดหน้าเว็บไม่สำเร็จ (รหัส {resp.status_code}) พบจากหน้า: {parent_url or 'หน้าแรก'}",
-                page_url=parent_url or url, target_url=url, owner=owner,
-                action_tip="ตรวจสอบและแก้ไขลิงก์ที่ชี้มายังหน้านี้ในระบบหลังบ้าน",
+                title=f"ลิงก์หน้าเว็บเสีย เปิดไม่ได้ (HTTP {resp.status_code})",
+                explanation="ผู้ใช้งานคลิกลิงก์แล้วไม่สามารถเปิดหน้าปลายทางได้ ทำให้เจอหน้าแจ้งข้อผิดพลาดแทนข้อมูลที่ต้องการ",
+                location_detail=loc_info,
+                root_cause=f"HTTP {resp.status_code} — {code_desc}",
+                page_url=parent_url or url,
+                target_url=url,
+                owner=owner,
+                action_tip="1) เปิดหน้า 'พบที่หน้า' แล้วมองหาปุ่มหรือข้อความตาม 'จุดที่พบ' 2) แก้ไขลิงก์ให้ชี้ไปหน้าที่ถูกต้อง หรือลบลิงก์ออกหากยกเลิกหน้านี้แล้ว",
             ))
-            continue
+            return out
 
-        result.pages_ok += 1
+        out["ok"] = True
         if elapsed > slow_sec:
-            result.findings.append(Finding(
-                site_id=site["id"], site_name=site["name"], category="AVAILABILITY",
-                severity="WARNING", title=f"หน้าเว็บโหลดช้า ({elapsed:.1f} วินาที)",
-                detail=f"ใช้เวลาตอบสนองเกินเกณฑ์ {slow_sec:.1f} วินาที",
+            out["findings"].append(Finding(
+                site_id=site["id"], site_name=site["name"],
+                category="PERF_SSL", issue_type="หน้าเว็บโหลดช้า",
+                severity="WARNING",
+                title=f"หน้าเว็บโหลดช้ากว่ามาตรฐาน ({elapsed:.2f} วินาที)",
+                explanation="หน้าเว็บเปิดได้แต่ใช้เวลารอนานเกินเกณฑ์ อาจทำให้ประชาชนปิดหน้าเว็บหนีหรือใช้งานบนมือถือติดขัด",
+                location_detail=f"เวลาตอบสนองจริง: {elapsed:.2f} วินาที (เกณฑ์มาตรฐานไม่เกิน {slow_sec:.1f} วินาที)",
+                root_cause=f"เซิร์ฟเวอร์ตอบสนองช้ากว่าเกณฑ์ {elapsed - slow_sec:.2f} วินาที",
                 page_url=url, owner=owner,
-                action_tip="ตรวจสอบประสิทธิภาพเซิร์ฟเวอร์หรือขนาดภาพ/คิวรีฐานข้อมูลในหน้านี้",
+                action_tip="1) ตรวจสอบขนาดรูปภาพหรือไฟล์สื่อขนาดใหญ่ในหน้านี้ 2) ตรวจสอบความเร็วคิวรีฐานข้อมูลและการตั้งค่าแคช (Cache) บนเซิร์ฟเวอร์",
             ))
 
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if ctype and "html" not in ctype and "xhtml" not in ctype:
-            continue
+            return out
 
         resp.encoding = resp.encoding or resp.apparent_encoding or "utf-8"
         soup = BeautifulSoup(resp.text, "html.parser")
         if url == base_norm:
-            landing_text = soup.get_text(" ", strip=True)
+            out["landing_text"] = soup.get_text(" ", strip=True)
 
         # ตรวจความปลอดภัยและ Error บนหน้า
-        result.findings.extend(check_security_on_page(site, url, soup, sec_rules, whitelist))
+        out["findings"].extend(check_security_on_page(site, url, soup, sec_rules, whitelist))
 
-        # เก็บลิงก์หน้าย่อยและไฟล์ดาวน์โหลด
+        effective_hosts = set(allowed_hosts)
+        if out["final_host"] in allowed_hosts:
+            effective_hosts.update(host_variants(out["final_host"]))
+
         for a in soup.find_all("a", href=True):
             raw_href = (a.get("href") or "").strip()
             if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
@@ -694,39 +886,183 @@ def scan_site(
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 continue
             path_l = parsed.path.lower()
+            a_txt = describe_anchor(a)
 
             if any(path_l.endswith(ext) for ext in DOC_EXTENSIONS) or a.has_attr("download"):
-                if full_href not in discovered_files and len(discovered_files) < 120:
-                    discovered_files[full_href] = url
+                out["child_files"].append((full_href, a_txt))
                 continue
 
             if any(path_l.endswith(ext) for ext in MEDIA_SKIP_EXTS):
                 continue
 
-            if parsed.hostname.lower() == base_host and depth < max_depth and full_href not in visited:
-                visited.add(full_href)
-                queue.append((full_href, depth + 1, url))
+            if parsed.hostname.lower() in effective_hosts:
+                out["child_pages"].append((full_href, a_txt))
+
+        return out
+    finally:
+        resp.close()
+
+
+def scan_site(
+    site: Dict[str, Any],
+    global_cfg: Dict[str, Any],
+    sec_rules: Dict[str, Any],
+    whitelist: Dict[str, Any],
+) -> SiteResult:
+    t_site_start = time.monotonic()
+    result = SiteResult(site_id=site["id"], site_name=site["name"], base_url=site["base_url"])
+    crawl_cfg = site.get("crawl") or {}
+
+    # ค่า 0 หมายถึงไม่จำกัด (สแกนทุกหน้า/ทุกไฟล์ที่พบ)
+    max_pages = int(crawl_cfg.get("max_pages", 0))
+    max_depth = int(crawl_cfg.get("max_depth", 0))
+    max_files = int(crawl_cfg.get("max_files", 0))
+    max_scan_minutes = float(crawl_cfg.get("max_scan_minutes", 45))
+    max_variants_per_path = int(crawl_cfg.get("max_variants_per_path", 50))
+
+    max_workers = int(global_cfg.get("max_workers", 12))
+    timeout = int(global_cfg.get("request_timeout_sec", 15))
+    owner = site.get("owner_default", "IT_INFRA")
+
+    desktop_ua = (global_cfg.get("user_agents") or {}).get("desktop", "DOH-DQ-Monitor/2.0")
+    session = create_session(desktop_ua, max_workers=max_workers)
+    ignored_urls = {normalize_url(u) for u in (whitelist.get("ignored_urls") or [])}
+
+    # 1. ตรวจ SSL
+    if crawl_cfg.get("check_ssl", True):
+        result.ssl_checked = 1
+        days_left = check_ssl_days_left(site["base_url"])
+        result.ssl_days_left = days_left
+        warn_days = int(sec_rules.get("ssl_warning_days", 30))
+        if days_left is not None and days_left <= warn_days:
+            result.findings.append(Finding(
+                site_id=site["id"], site_name=site["name"],
+                category="PERF_SSL", issue_type="ใบรับรอง SSL ใกล้หมดอายุ",
+                severity="CRITICAL" if days_left <= 7 else "WARNING",
+                title=f"ใบรับรองความปลอดภัย SSL ใกล้หมดอายุ (เหลือ {days_left} วัน)",
+                explanation="หากใบรับรอง SSL หมดอายุ เบราว์เซอร์จะขึ้นหน้าจอเตือนสีแดงว่าไม่ปลอดภัย ทำให้ประชาชนเข้าใช้งานเว็บไม่ได้",
+                location_detail=f"โดเมนหลัก: {urlparse(site['base_url']).hostname}",
+                root_cause=f"ใบรับรอง HTTPS ของ {site['base_url']} จะหมดอายุในอีก {days_left} วัน (เกณฑ์แจ้งเตือน ≤ {warn_days} วัน)",
+                page_url=site["base_url"], owner="IT_INFRA",
+                action_tip="แจ้งทีมโครงสร้างพื้นฐาน (IT Infra) ดำเนินการต่ออายุและติดตั้งใบรับรอง SSL ก่อนวันหมดอายุ",
+            ))
+
+    # 2. กวาดหน้าเว็บแบบ Concurrent BFS (สแกนทุกหน้าถ้า max_pages=0 และ max_depth=0)
+    base_norm = normalize_url(site["base_url"])
+    allowed_hosts = host_variants(urlparse(base_norm).hostname or "")
+    queue = deque([(base_norm, 0, "", "หน้าแรกหลัก")])
+    visited: Set[str] = {base_norm}
+    path_variant_counter: Counter = Counter()
+    discovered_files: Dict[str, Tuple[str, str]] = {}   # file_url -> (source_page_url, anchor_text)
+    response_times: List[float] = []
+    landing_text = ""
+
+    limit_pages_txt = "ไม่จำกัด" if max_pages <= 0 else f"{max_pages} หน้า"
+    limit_depth_txt = "ไม่จำกัด" if max_depth <= 0 else f"ลึก {max_depth}"
+    print(
+        f"[{site['id']}] เริ่มสแกน {site['base_url']} (หน้า={limit_pages_txt}, ระดับ={limit_depth_txt}, workers={max_workers})",
+        flush=True,
+    )
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        while queue:
+            if max_pages > 0 and result.pages_scanned >= max_pages:
+                break
+            if max_scan_minutes > 0 and (time.monotonic() - t_site_start) >= max_scan_minutes * 60:
+                result.stopped_by_time_limit = True
+                print(f"[{site['id']}] ครบกำหนดเวลาสแกนสูงสุด {max_scan_minutes:.0f} นาที หยุดกวาดหน้าเพิ่มเติม", flush=True)
+                break
+
+            batch_limit = max_workers * 2
+            if max_pages > 0:
+                batch_limit = min(batch_limit, max_pages - result.pages_scanned)
+
+            batch = []
+            while queue and len(batch) < batch_limit:
+                item = queue.popleft()
+                if item[0] in ignored_urls:
+                    continue
+                batch.append(item)
+
+            if not batch:
+                continue
+
+            futs = [
+                executor.submit(
+                    fetch_and_inspect_page,
+                    session, site, u, d, p_u, a_t, base_norm, allowed_hosts,
+                    global_cfg, sec_rules, whitelist,
+                )
+                for (u, d, p_u, a_t) in batch
+            ]
+
+            for fut in as_completed(futs):
+                page_res = fut.result()
+                result.pages_scanned += 1
+                if page_res["elapsed"] is not None:
+                    response_times.append(page_res["elapsed"])
+                if page_res["ok"]:
+                    result.pages_ok += 1
+                if page_res["url"] == base_norm and page_res["landing_text"]:
+                    landing_text = page_res["landing_text"]
+                    if page_res["final_host"]:
+                        allowed_hosts.update(host_variants(page_res["final_host"]))
+
+                result.findings.extend(page_res["findings"])
+
+                for f_url, f_anchor in page_res["child_files"]:
+                    if f_url not in discovered_files:
+                        if max_files <= 0 or len(discovered_files) < max_files:
+                            discovered_files[f_url] = (page_res["url"], f_anchor)
+
+                next_depth = page_res["depth"] + 1
+                if max_depth <= 0 or next_depth <= max_depth:
+                    for c_url, c_anchor in page_res["child_pages"]:
+                        if c_url in visited or c_url in ignored_urls:
+                            continue
+                        # กันลูปไม่รู้จบจาก Query String ซ้ำ ๆ (เช่น ?page=1..9999 หรือปฏิทิน)
+                        parsed_c = urlparse(c_url)
+                        if parsed_c.query and max_variants_per_path > 0:
+                            path_key = f"{parsed_c.hostname}{parsed_c.path}"
+                            if path_variant_counter[path_key] >= max_variants_per_path:
+                                continue
+                            path_variant_counter[path_key] += 1
+                        visited.add(c_url)
+                        queue.append((c_url, next_depth, page_res["url"], c_anchor))
+
+            if result.pages_scanned % 50 < len(batch):
+                print(
+                    f"[{site['id']}] ความคืบหน้า: สแกนแล้ว {result.pages_scanned} หน้า "
+                    f"(รอคิว {len(queue)} หน้า | พบไฟล์ {len(discovered_files)} ไฟล์)",
+                    flush=True,
+                )
 
     # 3. ตรวจเมนูบังคับ (mandatory_links_text) บนหน้าแรก
     if landing_text:
         missing_menus = [m for m in (site.get("mandatory_links_text") or []) if m.lower() not in landing_text.lower()]
         if missing_menus:
             result.findings.append(Finding(
-                site_id=site["id"], site_name=site["name"], category="AVAILABILITY",
+                site_id=site["id"], site_name=site["name"],
+                category="PAGE", issue_type="เมนูสำคัญบนหน้าแรกหายไป",
                 severity="WARNING",
                 title=f"ไม่พบเมนูสำคัญบนหน้าแรก ({len(missing_menus)} รายการ)",
-                detail=f"เมนูที่หายไปหรือเปลี่ยนชื่อ: {', '.join(missing_menus)}",
+                explanation="เมนูหลักที่กำหนดไว้ว่าต้องมีบนหน้าแรกไม่ปรากฏ อาจเกิดจากการปรับแก้เทมเพลตผิดพลาดหรือเปลี่ยนชื่อเมนู",
+                location_detail=f"รายการเมนูที่ไม่พบ: {', '.join(missing_menus)}",
+                root_cause=f"ไม่พบข้อความเมนูบังคับบนหน้าแรกของ {base_norm}",
                 page_url=base_norm, owner=owner,
-                action_tip="ตรวจสอบแถบเมนูหน้าแรก หากมีการเปลี่ยนชื่อเมนูให้อัปเดตใน config/sites.yaml",
+                action_tip="1) ตรวจสอบแถบเมนูหน้าแรกของเว็บไซต์ 2) หากมีการเปลี่ยนชื่อเมนูอย่างเป็นทางการให้อัปเดตในไฟล์ config/sites.yaml",
             ))
 
-    # 4. ตรวจไฟล์เอกสารแบบ Parallel
+    # 4. ตรวจไฟล์เอกสารทั้งหมดแบบ Parallel
     if crawl_cfg.get("check_files", True) and discovered_files:
-        print(f"[{site['id']}] กำลังตรวจไฟล์เอกสาร {len(discovered_files)} ไฟล์ ...", flush=True)
-        with ThreadPoolExecutor(max_workers=min(4, max_workers)) as ex:
+        print(f"[{site['id']}] กำลังตรวจไฟล์เอกสารทั้งหมด {len(discovered_files)} ไฟล์ ...", flush=True)
+        with ThreadPoolExecutor(max_workers=max(6, min(12, max_workers))) as ex:
             futs = {
-                ex.submit(check_file_integrity, session, site, fu, src_u, global_cfg, sec_rules): fu
-                for fu, src_u in discovered_files.items()
+                ex.submit(
+                    check_file_integrity,
+                    session, site, fu, src_u, a_txt, global_cfg, sec_rules,
+                ): fu
+                for fu, (src_u, a_txt) in discovered_files.items()
             }
             for fut in as_completed(futs):
                 ok_file, f_issue = fut.result()
@@ -747,12 +1083,15 @@ def scan_site(
     if result.pages_ok < min_pages:
         result.status = "SCAN_FAILED"
         result.findings.insert(0, Finding(
-            site_id=site["id"], site_name=site["name"], category="SELF_CHECK",
+            site_id=site["id"], site_name=site["name"],
+            category="PAGE", issue_type="SCAN_FAILED (ตรวจได้น้อยผิดปกติ)",
             severity="CRITICAL",
             title=f"SCAN_FAILED: กวาดหน้าสำเร็จต่ำกว่าเกณฑ์ ({result.pages_ok}/{min_pages} หน้า)",
-            detail="เว็บไซต์อาจล่ม ปิดปรับปรุง หรือบล็อกการเข้าถึงจากบอทตรวจสอบ",
+            explanation="ระบบตรวจสอบไม่สามารถกวาดหน้าเว็บได้ตามจำนวนขั้นต่ำ อาจเกิดจากเว็บล่ม URL ไม่ถูกต้อง หรือเซิร์ฟเวอร์บล็อกบอทตรวจสอบ",
+            location_detail=f"หน้าแรกที่ตั้งค่าไว้: {base_norm}",
+            root_cause=f"เปิดหน้าเว็บสำเร็จเพียง {result.pages_ok} หน้า จากขั้นต่ำที่กำหนดไว้ {min_pages} หน้า",
             page_url=base_norm, owner="IT_INFRA",
-            action_tip="ตรวจสอบการเข้าถึงหน้าเว็บจริงและตรวจ Log ของ GitHub Actions",
+            action_tip="1) ตรวจสอบว่า URL ใน config/sites.yaml ถูกต้องหรือไม่ 2) ลองเปิดเว็บจริงและเช็ก Firewall/WAF ว่าบล็อก IP จาก GitHub Actions หรือไม่",
         ))
 
     # ลบรายการซ้ำและเรียงตามความรุนแรง
@@ -771,10 +1110,13 @@ def scan_site(
         else:
             result.status = "PASS"
 
+    result.scan_duration_sec = time.monotonic() - t_site_start
     session.close()
     print(
-        f"[{site['id']}] เสร็จสิ้น: สถานะ={result.status} | หน้า={result.pages_ok}/{result.pages_scanned} "
-        f"| ไฟล์={result.files_ok}/{result.files_checked} | CRITICAL={result.critical_count} WARNING={result.warning_count}",
+        f"[{site['id']}] เสร็จสิ้น ({result.scan_duration_sec:.1f}s): สถานะ={result.status} "
+        f"| หน้า={result.pages_ok}/{result.pages_scanned} "
+        f"| ไฟล์={result.files_ok}/{result.files_checked} "
+        f"| CRITICAL={result.critical_count} WARNING={result.warning_count}",
         flush=True,
     )
     return result
@@ -786,122 +1128,289 @@ def build_email_html(
     date_th: str,
     time_th: str,
     site_results: List[SiteResult],
+    max_cards: Optional[int] = 80,
 ) -> str:
     all_findings = [f for s in site_results for f in s.findings]
-    all_findings.sort(key=lambda x: (SEVERITY_ORDER.get(x.severity, 9), x.site_id))
+    all_findings.sort(key=lambda x: (SEVERITY_ORDER.get(x.severity, 9), x.category, x.site_id))
+
+    total_pages = sum(s.pages_scanned for s in site_results)
+    ok_pages = sum(s.pages_ok for s in site_results)
+    total_files = sum(s.files_checked for s in site_results)
+    ok_files = sum(s.files_ok for s in site_results)
+    total_ssl = sum(s.ssl_checked for s in site_results)
+
+    total_checked = total_pages + total_files
+    total_ok = ok_pages + ok_files
+    total_issues = len(all_findings)
     crit_total = sum(s.critical_count for s in site_results)
     warn_total = sum(s.warning_count for s in site_results)
     scan_failed = any(s.status == "SCAN_FAILED" for s in site_results)
+    uptime_pct = (total_ok / total_checked * 100.0) if total_checked > 0 else 0.0
 
+    # สถิติแยก 4 หมวดหมู่แบบ Watchdog เดิม
+    cat_issues = Counter(f.category for f in all_findings)
+    cat_cards_data = [
+        ("PAGE", "เนื้อหา/หน้าเว็บ", total_pages, ok_pages, cat_issues.get("PAGE", 0)),
+        ("FILE", "เอกสาร/ไฟล์แนบ", total_files, ok_files, cat_issues.get("FILE", 0)),
+        ("PERF_SSL", "ความเร็วเว็บ / SSL", ok_pages + total_ssl, max(0, (ok_pages + total_ssl) - cat_issues.get("PERF_SSL", 0)), cat_issues.get("PERF_SSL", 0)),
+        ("SECURITY", "ความมั่นคงปลอดภัย", ok_pages, max(0, ok_pages - cat_issues.get("SECURITY", 0)), cat_issues.get("SECURITY", 0)),
+    ]
+
+    # แบนเนอร์แจ้งเตือนหลักด้านบน
     if scan_failed or crit_total > 0:
-        badge_bg, badge_fg, badge_text = "#fef2f2", "#b91c1c", f"CRITICAL • พบปัญหาวิกฤต {crit_total} รายการ"
+        banner_bg, banner_border, banner_fg = "#fef2f2", "#dc2626", "#991b1b"
+        banner_title = f"พบจุดผิดปกติระดับวิกฤต {crit_total} รายการ (รวมทั้งหมด {total_issues} รายการ)"
+        banner_sub = f"จากการตรวจสอบทั้งหมด {total_checked:,} รายการ (อัตราความพร้อมใช้งาน {uptime_pct:.2f}%) กรุณาตรวจสอบและดำเนินการแก้ไขโดยด่วน"
     elif warn_total > 0:
-        badge_bg, badge_fg, badge_text = "#fffbeb", "#b45309", f"WARNING • พบข้อควรระวัง {warn_total} รายการ"
+        banner_bg, banner_border, banner_fg = "#fffbeb", "#d97706", "#92400e"
+        banner_title = f"พบข้อควรระวัง {warn_total} รายการ จากการตรวจสอบทั้งหมด {total_checked:,} รายการ"
+        banner_sub = f"ภาพรวมระบบพร้อมใช้งาน {uptime_pct:.2f}% แนะนำให้ตรวจสอบรายการแจ้งเตือนด้านล่างเพื่อปรับปรุงคุณภาพเว็บไซต์"
     else:
-        badge_bg, badge_fg, badge_text = "#ecfdf5", "#065f46", "PASS • ทุกระบบพร้อมใช้งานปกติ"
+        banner_bg, banner_border, banner_fg = "#ecfdf5", "#059669", "#065f46"
+        banner_title = f"ทุกระบบพร้อมใช้งานปกติ 100% (ตรวจครบ {total_checked:,} รายการ)"
+        banner_sub = "ไม่พบลิงก์เสีย ไฟล์เสียหาย ปัญหาความเร็ว หรือความเสี่ยงด้านความมั่นคงปลอดภัย"
 
     status_styles = {
-        "PASS": ("#ecfdf5", "#065f46"),
-        "WARNING": ("#fffbeb", "#b45309"),
-        "CRITICAL": ("#fef2f2", "#b91c1c"),
-        "SCAN_FAILED": ("#450a0a", "#ffffff"),
+        "PASS": ("#ecfdf5", "#065f46", "ปกติ (PASS)"),
+        "WARNING": ("#fffbeb", "#b45309", "ข้อควรระวัง"),
+        "CRITICAL": ("#fef2f2", "#b91c1c", "วิกฤต"),
+        "SCAN_FAILED": ("#450a0a", "#ffffff", "สแกนไม่สำเร็จ"),
     }
 
+    # ตารางสรุปรายพอร์ทัล
     site_rows = []
     for s in site_results:
-        bg, fg = status_styles.get(s.status, ("#f1f5f9", "#334155"))
+        bg, fg, st_label = status_styles.get(s.status, ("#f1f5f9", "#334155", s.status))
         ssl_txt = f"{s.ssl_days_left} วัน" if s.ssl_days_left is not None else "-"
         spd_txt = f"{s.avg_response_sec:.2f}s" if s.avg_response_sec is not None else "-"
+        dur_txt = f"{s.scan_duration_sec:.0f}s"
+        note_limit = ' <span style="color:#b45309;font-size:10px;">(ตัดรอบตามเวลา)</span>' if s.stopped_by_time_limit else ""
         site_rows.append(f"""
           <tr>
-            <td style="padding:10px; border-bottom:1px solid #e2e8f0;">
-              <strong>{html.escape(s.site_name)}</strong><br/>
+            <td style="padding:10px 8px; border-bottom:1px solid #e2e8f0;">
+              <strong style="color:#0f172a;">{html.escape(s.site_name)}</strong>{note_limit}<br/>
               <span style="font-size:11px; color:#64748b;">{html.escape(s.base_url)}</span>
             </td>
-            <td align="center" style="padding:10px; border-bottom:1px solid #e2e8f0;">
-              <span style="background:{bg}; color:{fg}; font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px;">{s.status}</span>
+            <td align="center" style="padding:10px 6px; border-bottom:1px solid #e2e8f0;">
+              <span style="background:{bg}; color:{fg}; font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; white-space:nowrap;">{st_label}</span>
             </td>
-            <td align="center" style="padding:10px; border-bottom:1px solid #e2e8f0;">{s.pages_ok}/{s.pages_scanned}</td>
-            <td align="center" style="padding:10px; border-bottom:1px solid #e2e8f0;">{s.files_ok}/{s.files_checked}</td>
-            <td align="center" style="padding:10px; border-bottom:1px solid #e2e8f0;">{ssl_txt}<br/><span style="font-size:11px; color:#64748b;">{spd_txt}</span></td>
-            <td align="center" style="padding:10px; border-bottom:1px solid #e2e8f0;">
+            <td align="center" style="padding:10px 6px; border-bottom:1px solid #e2e8f0;">{s.pages_ok:,}/{s.pages_scanned:,}</td>
+            <td align="center" style="padding:10px 6px; border-bottom:1px solid #e2e8f0;">{s.files_ok:,}/{s.files_checked:,}</td>
+            <td align="center" style="padding:10px 6px; border-bottom:1px solid #e2e8f0;">{ssl_txt}<br/><span style="font-size:11px; color:#64748b;">{spd_txt} ({dur_txt})</span></td>
+            <td align="center" style="padding:10px 6px; border-bottom:1px solid #e2e8f0;">
               <strong style="color:#dc2626;">{s.critical_count}</strong> / <strong style="color:#d97706;">{s.warning_count}</strong>
             </td>
           </tr>
         """)
 
-    issue_cards = []
-    for idx, f in enumerate(all_findings[:50], start=1):
-        is_crit = f.severity == "CRITICAL"
-        border_c = "#e11d48" if is_crit else "#d97706"
-        tag_bg = "#fef2f2" if is_crit else "#fffbeb"
-        tag_fg = "#be123c" if is_crit else "#b45309"
-        target_html = (
-            f'<div><strong>ลิงก์ปลายทาง:</strong> <a href="{html.escape(f.target_url, quote=True)}" style="color:#0369a1;">{html.escape(f.target_url)}</a></div>'
-            if f.target_url else ""
-        )
-        issue_cards.append(f"""
-          <div style="background:#ffffff; border:1px solid #e2e8f0; border-left:4px solid {border_c}; border-radius:10px; padding:14px; margin-bottom:12px;">
-            <div style="margin-bottom:6px;">
-              <span style="background:{tag_bg}; color:{tag_fg}; font-size:11px; font-weight:700; padding:2px 9px; border-radius:999px;">{f.severity}</span>
-              <span style="background:#f1f5f9; color:#334155; font-size:11px; font-weight:600; padding:2px 9px; border-radius:999px; margin-left:4px;">{html.escape(f.category)}</span>
-              <span style="background:#ecfdf5; color:#065f46; font-size:11px; font-weight:600; padding:2px 9px; border-radius:999px; margin-left:4px;">{html.escape(f.site_id)}</span>
-            </div>
-            <div style="font-size:14.5px; font-weight:700; color:#0f172a; margin-bottom:6px;">{idx}. {html.escape(f.title)}</div>
-            <div style="font-size:12.5px; color:#334155; line-height:1.55;">
-              <div><strong>รายละเอียด:</strong> {html.escape(f.detail)}</div>
-              <div><strong>หน้าที่พบ:</strong> <a href="{html.escape(f.page_url, quote=True)}" style="color:#0369a1;">{html.escape(f.page_url)}</a></div>
-              {target_html}
-              <div style="margin-top:6px; background:#fffbeb; border-radius:6px; padding:6px 10px; color:#78350f;">
-                <strong>แนวทางแก้ไข ({html.escape(f.owner)}):</strong> {html.escape(f.action_tip)}
+    # กล่องภาพรวมตามหมวดหมู่ 2x2 แบบเดิม
+    def _cat_box(cat_key: str, label: str, total_n: int, ok_n: int, err_n: int) -> str:
+        _, accent, tint = CATEGORY_META.get(cat_key, (label, "#334155", "#f8fafc"))
+        if err_n > 0:
+            pill = f'<span style="background:#fef2f2; color:#b91c1c; font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px;">พบปัญหา {err_n:,}</span>'
+        else:
+            pill = '<span style="background:#ecfdf5; color:#065f46; font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px;">ปกติ 100%</span>'
+        return f"""
+          <td width="50%" valign="top" style="padding:6px;">
+            <div style="background:#ffffff; border:1px solid #e2e8f0; border-top:3px solid {accent}; border-radius:10px; padding:12px 14px;">
+              <table width="100%" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td style="font-size:13px; font-weight:700; color:#0f172a;">{html.escape(label)}</td>
+                  <td align="right">{pill}</td>
+                </tr>
+              </table>
+              <div style="margin-top:8px; font-size:12px; color:#475569;">
+                ตรวจแล้ว <strong>{total_n:,}</strong> รายการ &nbsp;•&nbsp; ปกติ <strong style="color:#059669;">{ok_n:,}</strong>
               </div>
+            </div>
+          </td>
+        """
+
+    cat_grid_html = f"""
+      <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse; margin-bottom:20px;">
+        <tr>
+          {_cat_box(*cat_cards_data[0])}
+          {_cat_box(*cat_cards_data[1])}
+        </tr>
+        <tr>
+          {_cat_box(*cat_cards_data[2])}
+          {_cat_box(*cat_cards_data[3])}
+        </tr>
+      </table>
+    """
+
+    # การ์ดรายละเอียดปัญหาแบบ Watchdog เดิม (ครบ 6 ส่วนชี้ชัด)
+    display_findings = all_findings if max_cards is None else all_findings[:max_cards]
+    issue_cards = []
+    for idx, f in enumerate(display_findings, start=1):
+        is_crit = f.severity == "CRITICAL"
+        border_c = "#dc2626" if is_crit else "#d97706"
+        sev_bg = "#fef2f2" if is_crit else "#fffbeb"
+        sev_fg = "#b91c1c" if is_crit else "#b45309"
+        sev_th = "วิกฤต (CRITICAL)" if is_crit else "ควรตรวจสอบ (WARNING)"
+        cat_th, cat_fg, cat_bg = CATEGORY_META.get(f.category, (f.category, "#334155", "#f1f5f9"))
+
+        target_row = ""
+        if f.target_url:
+            target_row = f"""
+              <tr>
+                <td width="115" valign="top" style="padding:3px 0; color:#475569; font-weight:700;">ลิงก์ที่มีปัญหา:</td>
+                <td valign="top" style="padding:3px 0; word-break:break-all;">
+                  <a href="{html.escape(f.target_url, quote=True)}" style="color:#b91c1c; text-decoration:underline;">{html.escape(f.target_url)}</a>
+                </td>
+              </tr>
+            """
+
+        issue_cards.append(f"""
+          <div style="background:#ffffff; border:1px solid #e2e8f0; border-left:4px solid {border_c}; border-radius:10px; padding:14px 16px; margin-bottom:14px;">
+            <div style="margin-bottom:8px;">
+              <span style="background:{cat_bg}; color:{cat_fg}; font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px;">
+                {html.escape(cat_th)} • {html.escape(f.issue_type)}
+              </span>
+              <span style="background:{sev_bg}; color:{sev_fg}; font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; margin-left:4px;">
+                {sev_th}
+              </span>
+              <span style="background:#f1f5f9; color:#334155; font-size:11px; font-weight:600; padding:3px 9px; border-radius:999px; margin-left:4px;">
+                {html.escape(f.site_name)}
+              </span>
+            </div>
+            <div style="font-size:14.5px; font-weight:700; color:#0f172a; margin-bottom:8px;">
+              {idx}. {html.escape(f.title)}
+            </div>
+            <table width="100%" cellspacing="0" cellpadding="0" style="font-size:12.5px; color:#334155; line-height:1.55;">
+              <tr>
+                <td width="115" valign="top" style="padding:3px 0; color:#475569; font-weight:700;">คำอธิบาย:</td>
+                <td valign="top" style="padding:3px 0;">{html.escape(f.explanation)}</td>
+              </tr>
+              <tr>
+                <td width="115" valign="top" style="padding:3px 0; color:#475569; font-weight:700;">จุดที่พบ:</td>
+                <td valign="top" style="padding:3px 0; color:#0f172a; font-weight:600;">{html.escape(f.location_detail)}</td>
+              </tr>
+              <tr>
+                <td width="115" valign="top" style="padding:3px 0; color:#475569; font-weight:700;">พบที่หน้า:</td>
+                <td valign="top" style="padding:3px 0; word-break:break-all;">
+                  <a href="{html.escape(f.page_url, quote=True)}" style="color:#0369a1; text-decoration:underline;">{html.escape(f.page_url)}</a>
+                </td>
+              </tr>
+              {target_row}
+              <tr>
+                <td width="115" valign="top" style="padding:3px 0; color:#475569; font-weight:700;">สาเหตุ:</td>
+                <td valign="top" style="padding:3px 0; color:#991b1b;">{html.escape(f.root_cause)}</td>
+              </tr>
+            </table>
+            <div style="margin-top:9px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:8px 12px; font-size:12.5px; color:#78350f; line-height:1.55;">
+              <strong>วิธีแก้ไข ({html.escape(f.owner)}):</strong> {html.escape(f.action_tip)}
             </div>
           </div>
         """)
 
+    truncated_note = ""
+    if max_cards is not None and len(all_findings) > max_cards:
+        remain = len(all_findings) - max_cards
+        truncated_note = f"""
+          <div style="background:#f8fafc; border:1px dashed #94a3b8; border-radius:10px; padding:12px 16px; text-align:center; font-size:12.5px; color:#334155;">
+            แสดงรายละเอียดในอีเมล {max_cards} รายการแรก (ยังมีอีก <strong>{remain:,}</strong> รายการ — สามารถดาวน์โหลดรายงานฉบับเต็ม <code>latest_report.html</code> ได้จาก GitHub Actions Artifacts)
+          </div>
+        """
+
     findings_section = (
-        "".join(issue_cards)
+        "".join(issue_cards) + truncated_note
         if issue_cards
-        else '<div style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:12px; padding:20px; text-align:center; color:#065f46; font-weight:700;">ไม่พบจุดผิดปกติ ทุกระบบพร้อมใช้งาน 100%</div>'
+        else '<div style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:12px; padding:22px; text-align:center; color:#065f46; font-weight:700; font-size:14px;">ไม่พบจุดผิดปกติ ทุกระบบพร้อมใช้งาน 100%</div>'
     )
 
     return f"""<!DOCTYPE html>
-<html lang="th"><head><meta charset="UTF-8"></head>
-<body style="margin:0; padding:20px; background:#f2f8f5; font-family:Tahoma,'Segoe UI',Arial,sans-serif; color:#0f172a;">
-  <div style="max-width:720px; margin:0 auto; background:#ffffff; border-radius:18px; overflow:hidden; border:1px solid #d4e9de;">
-    <div style="background:#007a4d; color:#ffffff; padding:20px 24px;">
+<html lang="th"><head><meta charset="UTF-8"><title>{html.escape(project_name)}</title></head>
+<body style="margin:0; padding:20px; background:#eef5f1; font-family:Tahoma,'Segoe UI',Arial,sans-serif; color:#0f172a;">
+  <div style="max-width:760px; margin:0 auto; background:#ffffff; border-radius:16px; overflow:hidden; border:1px solid #d1e7dd;">
+
+    <!-- Header แบบ DOH Anamai Watchdog -->
+    <div style="background:#006943; color:#ffffff; padding:22px 26px;">
       <div style="font-size:12px; opacity:0.9;">{html.escape(org_name)}</div>
-      <div style="font-size:20px; font-weight:700; margin-top:4px;">{html.escape(project_name)} (Phase 1)</div>
-      <div style="font-size:12.5px; margin-top:6px;">รอบตรวจ: {html.escape(date_th)} เวลา {html.escape(time_th)}</div>
-    </div>
-    <div style="padding:20px 24px;">
-      <div style="margin-bottom:16px;">
-        <span style="background:{badge_bg}; color:{badge_fg}; font-size:13px; font-weight:700; padding:6px 14px; border-radius:999px;">{badge_text}</span>
+      <div style="font-size:20px; font-weight:700; margin-top:4px;">{html.escape(project_name)}</div>
+      <div style="font-size:12.5px; margin-top:6px; opacity:0.95;">
+        รายงานผลการตรวจสอบคุณภาพเว็บไซต์อัตโนมัติ • วันที่ {html.escape(date_th)} เวลา {html.escape(time_th)}
       </div>
-      <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse; font-size:12.5px; margin-bottom:22px;">
+    </div>
+
+    <div style="padding:22px 24px;">
+
+      <!-- แบนเนอร์สรุปสถานะภาพรวม -->
+      <div style="background:{banner_bg}; border:1px solid {banner_border}; border-left:5px solid {banner_border}; border-radius:10px; padding:14px 16px; margin-bottom:18px;">
+        <div style="font-size:15px; font-weight:700; color:{banner_fg};">{banner_title}</div>
+        <div style="font-size:12.5px; color:#334155; margin-top:4px;">{banner_sub}</div>
+      </div>
+
+      <!-- การ์ดตัวเลข KPI 4 ช่อง -->
+      <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse; margin-bottom:20px;">
+        <tr>
+          <td width="25%" style="padding:4px;">
+            <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:12px 8px; text-align:center;">
+              <div style="font-size:11.5px; color:#64748b;">ตรวจทั้งหมด</div>
+              <div style="font-size:20px; font-weight:700; color:#0f172a; margin-top:4px;">{total_checked:,}</div>
+              <div style="font-size:10.5px; color:#64748b;">หน้าเว็บ + ไฟล์</div>
+            </div>
+          </td>
+          <td width="25%" style="padding:4px;">
+            <div style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:10px; padding:12px 8px; text-align:center;">
+              <div style="font-size:11.5px; color:#065f46;">ใช้งานได้ปกติ</div>
+              <div style="font-size:20px; font-weight:700; color:#059669; margin-top:4px;">{total_ok:,}</div>
+              <div style="font-size:10.5px; color:#065f46;">รายการที่ผ่าน</div>
+            </div>
+          </td>
+          <td width="25%" style="padding:4px;">
+            <div style="background:#fef2f2; border:1px solid #fecaca; border-radius:10px; padding:12px 8px; text-align:center;">
+              <div style="font-size:11.5px; color:#991b1b;">พบปัญหา</div>
+              <div style="font-size:20px; font-weight:700; color:#dc2626; margin-top:4px;">{total_issues:,}</div>
+              <div style="font-size:10.5px; color:#991b1b;">วิกฤต {crit_total} / เตือน {warn_total}</div>
+            </div>
+          </td>
+          <td width="25%" style="padding:4px;">
+            <div style="background:#f0f9ff; border:1px solid #bae6fd; border-radius:10px; padding:12px 8px; text-align:center;">
+              <div style="font-size:11.5px; color:#075985;">ความพร้อมใช้งาน</div>
+              <div style="font-size:20px; font-weight:700; color:#0369a1; margin-top:4px;">{uptime_pct:.1f}%</div>
+              <div style="font-size:10.5px; color:#075985;">อัตราปกติรวม</div>
+            </div>
+          </td>
+        </tr>
+      </table>
+
+      <!-- ภาพรวมตามหมวดหมู่ 4 กลุ่ม -->
+      <div style="font-size:14.5px; font-weight:700; color:#064e3b; margin-bottom:8px;">ภาพรวมตามหมวดหมู่</div>
+      {cat_grid_html}
+
+      <!-- ตารางสรุปแยกแต่ละพอร์ทัล -->
+      <div style="font-size:14.5px; font-weight:700; color:#064e3b; margin-bottom:8px;">สรุปรายเว็บไซต์ที่ตรวจสอบ ({len(site_results)} ระบบ)</div>
+      <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse; font-size:12.5px; margin-bottom:24px; border:1px solid #e2e8f0; border-radius:8px; overflow:hidden;">
         <thead>
           <tr style="background:#f8fafc; color:#475569;">
-            <th align="left" style="padding:9px; border-bottom:2px solid #cbd5e1;">พอร์ทัล</th>
-            <th align="center" style="padding:9px; border-bottom:2px solid #cbd5e1;">สถานะ</th>
-            <th align="center" style="padding:9px; border-bottom:2px solid #cbd5e1;">หน้าเว็บ</th>
-            <th align="center" style="padding:9px; border-bottom:2px solid #cbd5e1;">ไฟล์เอกสาร</th>
-            <th align="center" style="padding:9px; border-bottom:2px solid #cbd5e1;">SSL / เร็ว</th>
-            <th align="center" style="padding:9px; border-bottom:2px solid #cbd5e1;">Crit / Warn</th>
+            <th align="left" style="padding:9px 8px; border-bottom:2px solid #cbd5e1;">พอร์ทัล</th>
+            <th align="center" style="padding:9px 6px; border-bottom:2px solid #cbd5e1;">สถานะ</th>
+            <th align="center" style="padding:9px 6px; border-bottom:2px solid #cbd5e1;">หน้าเว็บ</th>
+            <th align="center" style="padding:9px 6px; border-bottom:2px solid #cbd5e1;">ไฟล์แนบ</th>
+            <th align="center" style="padding:9px 6px; border-bottom:2px solid #cbd5e1;">SSL / เร็ว</th>
+            <th align="center" style="padding:9px 6px; border-bottom:2px solid #cbd5e1;">Crit / Warn</th>
           </tr>
         </thead>
         <tbody>{''.join(site_rows)}</tbody>
       </table>
+
+      <!-- รายการปัญหาแบบละเอียด -->
       <div style="font-size:15px; font-weight:700; color:#064e3b; margin-bottom:12px;">
-        รายการที่ต้องตรวจสอบ ({len(all_findings)} รายการ)
+        รายการที่พบปัญหาและต้องตรวจสอบ ({len(all_findings):,} รายการ)
       </div>
       {findings_section}
+
+      <div style="margin-top:22px; padding-top:12px; border-top:1px solid #e2e8f0; font-size:11.5px; color:#64748b; text-align:center;">
+        ส่งอัตโนมัติโดย {html.escape(project_name)} • {html.escape(org_name)}
+      </div>
     </div>
   </div>
 </body></html>"""
 
 
 def build_email_plain(date_th: str, time_th: str, site_results: List[SiteResult]) -> str:
-    lines = [f"DOH Data Quality Monitoring (Phase 1) — {date_th} {time_th}", ""]
+    lines = [f"DOH Anamai Watchdog — รายงานตรวจคุณภาพเว็บไซต์ ({date_th} {time_th})", ""]
     for s in site_results:
         lines.append(
             f"- {s.site_name} [{s.status}] หน้า={s.pages_ok}/{s.pages_scanned} "
@@ -911,7 +1420,12 @@ def build_email_plain(date_th: str, time_th: str, site_results: List[SiteResult]
     if all_f:
         lines.append("\nรายการปัญหาที่พบ:")
         for i, f in enumerate(all_f[:50], start=1):
-            lines.append(f"{i}. [{f.severity}][{f.site_id}] {f.title} -> {f.target_url or f.page_url}")
+            lines.append(
+                f"{i}. [{f.severity}][{f.site_name}][{f.issue_type}] {f.title}\n"
+                f"   จุดที่พบ: {f.location_detail}\n"
+                f"   พบที่หน้า: {f.page_url}\n"
+                f"   สาเหตุ: {f.root_cause}"
+            )
     return "\n".join(lines)
 
 
@@ -937,7 +1451,7 @@ def send_gmail_report(subject: str, plain_body: str, html_body: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="DOH DQ Monitor — Phase 1")
+    parser = argparse.ArgumentParser(description="DOH DQ Monitor — Full Site Watchdog")
     parser.add_argument("--sites", nargs="*", help="ระบุ site_id ที่ต้องการสแกน (ว่าง = สแกนทั้งหมดที่เปิดใช้งาน)")
     parser.add_argument("--dry-run", action="store_true", help="รันสแกนและบันทึกไฟล์รายงานโดยไม่ส่งอีเมล")
     args = parser.parse_args()
@@ -958,7 +1472,7 @@ def main() -> None:
         if s.get("enabled", True) and (selected_ids is None or s["id"] in selected_ids)
     ]
     if not targets:
-        raise SystemExit("ไม่พบ site ที่ตรงเงื่อนไขใน config/sites.yaml")
+        raise SystemExit("ไม่พบ site ที่เปิดใช้งานใน config/sites.yaml")
 
     site_results = [
         scan_site(s, global_cfg, configs["security"], configs["whitelist"])
@@ -967,13 +1481,14 @@ def main() -> None:
 
     dt_now = now_th()
     date_th, time_th = format_thai_dt(dt_now)
-    project_name = global_cfg.get("project_name", "DOH Data Quality Monitoring System")
+    project_name = global_cfg.get("project_name", "DOH Anamai Watchdog")
     org_name = global_cfg.get("organization", "กรมอนามัย กระทรวงสาธารณสุข")
 
-    html_body = build_email_html(project_name, org_name, date_th, time_th, site_results)
+    # อีเมลแสดงสูงสุด 80 การ์ดกัน Gmail ตัดข้อความ ส่วนไฟล์รายงานใน Artifacts เก็บครบ 100%
+    email_html = build_email_html(project_name, org_name, date_th, time_th, site_results, max_cards=80)
+    full_html = build_email_html(project_name, org_name, date_th, time_th, site_results, max_cards=None)
     plain_body = build_email_plain(date_th, time_th, site_results)
 
-    # บันทึกรายงานสำหรับ GitHub Actions Artifacts
     reports_dir = repo_root / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     report_payload = {
@@ -993,22 +1508,23 @@ def main() -> None:
     (reports_dir / "latest_report.json").write_text(
         json.dumps(report_payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    (reports_dir / "latest_report.html").write_text(html_body, encoding="utf-8")
-    print(f"บันทึกรายงานลง {reports_dir} เรียบร้อยแล้ว", flush=True)
+    (reports_dir / "latest_report.html").write_text(full_html, encoding="utf-8")
+    print(f"บันทึกรายงานฉบับเต็มลง {reports_dir} เรียบร้อยแล้ว", flush=True)
 
     crit_total = sum(s.critical_count for s in site_results)
     warn_total = sum(s.warning_count for s in site_results)
+    portal_cnt = len(site_results)
     if any(s.status == "SCAN_FAILED" for s in site_results) or crit_total > 0:
-        subject = f"[CRITICAL: {crit_total} จุด] DOH Monitor รายงานตรวจเว็บ 3 พอร์ทัล ({date_th})"
+        subject = f"[วิกฤต {crit_total} จุด] {project_name} รายงานตรวจเว็บ {portal_cnt} พอร์ทัล ({date_th})"
     elif warn_total > 0:
-        subject = f"[WARNING: {warn_total} จุด] DOH Monitor รายงานตรวจเว็บ 3 พอร์ทัล ({date_th})"
+        subject = f"[แจ้งเตือน {warn_total} จุด] {project_name} รายงานตรวจเว็บ {portal_cnt} พอร์ทัล ({date_th})"
     else:
-        subject = f"[PASS 100%] DOH Monitor รายงานตรวจเว็บ 3 พอร์ทัล ({date_th})"
+        subject = f"[ปกติ 100%] {project_name} รายงานตรวจเว็บ {portal_cnt} พอร์ทัล ({date_th})"
 
     if args.dry_run:
         print(f"[DRY-RUN] ข้ามการส่งอีเมล | หัวข้อ: {subject}", flush=True)
     else:
-        send_gmail_report(subject, plain_body, html_body)
+        send_gmail_report(subject, plain_body, email_html)
 
 
 if __name__ == "__main__":
