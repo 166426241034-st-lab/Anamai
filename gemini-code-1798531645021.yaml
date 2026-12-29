@@ -1,0 +1,114 @@
+ssl_warning_days: 30
+
+gambling_keywords:
+  - "สล็อต"
+  - "สล็อตออนไลน์"
+  - "สล็อตเว็บตรง"
+  - "เว็บตรงไม่ผ่านเอเย่นต์"
+  - "บาคาร่า"
+  - "แทงบอล"
+  - "หวยออนไลน์"
+  - "คาสิโนออนไลน์"
+  - "เว็บพนัน"
+  - "พนันออนไลน์"
+  - "ฝากถอนไม่มีขั้นต่ำ"
+  - "ฝาก-ถอนออโต้"
+  - "เครดิตฟรี"
+  - "slot888"
+  - "ufabet"
+  - "pgslot"
+  - "pg slot"
+  - "joker123"
+  - "sagaming"
+  - "sexy baccarat"
+  - "sbobet"
+  - "ambbet"
+  - "123bet"
+  - "casino"
+
+nsfw_keywords:
+  - "หนังโป๊"
+  - "คลิปโป๊"
+  - "คลิปหลุด"
+  - "ดูหนังผู้ใหญ่"
+  - "เซ็กซ์ทอย"
+  - "ไซด์ไลน์"
+  - "รับงานเอน"
+  - "ขายตัว"
+  - "porn"
+  - "pornhub"
+  - "xnxx"
+  - "xvideos"
+  - "onlyfans"
+
+spam_keywords:
+  - "กู้เงินด่วนออนไลน์"
+  - "เงินกู้นอกระบบ"
+  - "สินเชื่อออนไลน์อนุมัติไว"
+  - "แจกเครดิตฟรี"
+  - "รับทำใบขับขี่ปลอม"
+  - "รับทำวุฒิปลอม"
+  - "ซื้อขายบัญชีม้า"
+  - "สมัครสมาชิกใหม่รับโบนัส"
+
+hidden_css_patterns:
+  - 'display\s*:\s*none'
+  - 'visibility\s*:\s*hidden'
+  - 'opacity\s*:\s*0(?:\.0+)?\b'
+  - 'font-size\s*:\s*0(?:px|pt|em|rem|%)?(?:\s|;|$)'
+  - 'text-indent\s*:\s*-\d{3,}'
+  - 'left\s*:\s*-\d{3,}'
+  - 'top\s*:\s*-\d{3,}'
+  - 'clip\s*:\s*rect\(\s*0'
+
+suspicious_domains_regex:
+  - '(^|\.)bit\.ly$'
+  - '(^|\.)tinyurl\.com$'
+  - '(^|\.)cutt\.ly$'
+  - '(^|\.)rebrand\.ly$'
+  - '(^|\.)shorturl\.at$'
+  - '(^|\.)rb\.gy$'
+  - '(?:^|[.-])(slot|slots|bet|betting|casino|baccarat|ufabet|pgslot|joker123|sagaming|ambbet|lotto)(?:[.-]|$)'
+  - '\.(?:bet|casino|vip|win|xyz|top|click|cfd|sbs|cyou)$'
+
+dangerous_file_extensions:
+  - ".exe"
+  - ".msi"
+  - ".bat"
+  - ".cmd"
+  - ".ps1"
+  - ".vbs"
+  - ".scr"
+  - ".apk"
+  - ".dmg"
+  - ".sh"
+  - ".pif"
+  - ".jar"
+
+technical_error_patterns:
+  - 'SQLSTATE\['
+  - 'Fatal error:\s'
+  - 'Parse error:\s'
+  - 'Warning:\s+(?:include|require|mysqli_|pg_|PDO|file_get_contents)'
+  - 'Uncaught\s+(?:Error|Exception|TypeError)'
+  - 'Traceback \(most recent call last\)'
+  - 'Database connection failed'
+  - 'Error establishing a database connection'
+  - 'mysqli_connect\('
+  - 'ORA-\d{5}'
+  - 'Server Error in .* Application'
+  - '404\s*-\s*File or directory not found'
+
+permission_lock_patterns:
+  body_keywords:
+    - "You need access"
+    - "Request access"
+    - "ขอสิทธิ์เข้าถึง"
+    - "คุณไม่มีสิทธิ์เข้าถึง"
+    - "Sign in to continue"
+    - "ลงชื่อเข้าใช้เพื่อดำเนินการต่อ"
+    - "This item might not exist or is no longer available"
+  url_hosts:
+    - "accounts.google.com"
+    - "login.microsoftonline.com"
+    - "login.live.com"
