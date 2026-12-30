@@ -35,6 +35,8 @@ ignored_domains_for_external_check:
   - "dohdatacenter.anamai.moph.go.th"
   - "dashboard.anamai.moph.go.th"
   - "google.com"
+  - "docs.google.com"
+  - "drive.google.com"
   - "youtube.com"
   - "youtu.be"
   - "facebook.com"
