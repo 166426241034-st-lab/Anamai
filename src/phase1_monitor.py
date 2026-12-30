@@ -9,6 +9,8 @@ import re
 import smtplib
 import socket
 import ssl
+import subprocess
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter, deque
@@ -25,6 +27,12 @@ import requests
 import yaml
 from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter
+
+try:
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except ImportError:
+    pass
 
 try:
     from pypdf import PdfReader
@@ -50,6 +58,10 @@ MEDIA_SKIP_EXTS = (
 TRACKING_QUERY_KEYS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "fbclid", "gclid", "mc_cid", "mc_eid",
+}
+SHORTENER_DOMAINS = {
+    "bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd",
+    "buff.ly", "cutt.ly", "rb.gy", "shorturl.at", "rebrand.ly", "s.id", "qr.ae",
 }
 
 CATEGORY_META = {
@@ -89,6 +101,17 @@ def is_same_org_host(host: str, base_hostname: str) -> bool:
     if not h or not b:
         return False
     return h == b or h.endswith("." + b)
+
+
+def is_domain_in_set(host: str, domain_set: Set[str]) -> bool:
+    h = bare_domain(host)
+    if not h:
+        return False
+    for d in domain_set:
+        d_clean = bare_domain(d)
+        if h == d_clean or h.endswith("." + d_clean):
+            return True
+    return False
 
 
 def normalize_url(url: str) -> str:
@@ -135,8 +158,19 @@ def is_ignored_url(
     return any(rx.search(norm) or rx.search(unquoted) for rx in ignored_url_rxs)
 
 
+def strip_code_hashes(raw_html: str) -> str:
+    """ตัดค่า hash/token แบบสุ่มใน integrity, nonce, base64 ออกเพื่อกันแจ้งเตือนหลอกในโค้ด"""
+    cleaned = re.sub(
+        r"""\b(?:integrity|nonce|data-hash|srcset)\s*=\s*(?:"[^"]*"|'[^']*')""",
+        " ",
+        raw_html,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,[a-z0-9+/=]+", " ", cleaned, flags=re.I)
+    return cleaned
+
+
 def finding_sort_key(f: "Finding") -> Tuple[int, int, int, str]:
-    # ดันหมวด SECURITY (เว็บพนัน/โดเมนต้องสงสัย/Cloaking) ขึ้นบนสุดของอีเมลเสมอ
     sec_priority = 0 if f.category == "SECURITY" else 1
     return (
         sec_priority,
@@ -265,6 +299,7 @@ class SiteResult:
     skipped_demo_items: int = 0
     ssl_checked: int = 0
     ssl_days_left: Optional[int] = None
+    ssl_chain_incomplete: bool = False
     avg_response_sec: Optional[float] = None
     scan_duration_sec: float = 0.0
     stopped_by_time_limit: bool = False
@@ -307,9 +342,10 @@ def is_maintenance_active(whitelist: Dict[str, Any]) -> Tuple[bool, str]:
     return True, mm.get("reason") or "อยู่ระหว่างปิดปรับปรุงระบบตามกำหนด"
 
 
-def create_session(user_agent: str, max_workers: int = 12) -> requests.Session:
+def create_session(user_agent: str, max_workers: int = 5, verify_ssl: bool = True) -> requests.Session:
     session = requests.Session()
-    pool_size = max(24, max_workers * 3)
+    session.verify = verify_ssl
+    pool_size = max(16, max_workers * 3)
     adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
@@ -332,18 +368,34 @@ def request_with_retry(
 ) -> Tuple[Optional[requests.Response], float, str]:
     retry_statuses = {429, 500, 502, 503, 504}
     last_err = ""
+    verify_override: Optional[bool] = None
     for attempt in range(max_retries):
         t0 = time.monotonic()
         try:
-            resp = session.get(
-                url, headers=headers, timeout=timeout, allow_redirects=True, stream=stream
-            )
+            kwargs: Dict[str, Any] = {
+                "headers": headers,
+                "timeout": timeout,
+                "allow_redirects": True,
+                "stream": stream,
+            }
+            if verify_override is not None:
+                kwargs["verify"] = verify_override
+            resp = session.get(url, **kwargs)
             elapsed = time.monotonic() - t0
             if resp.status_code in retry_statuses and attempt < max_retries - 1:
                 resp.close()
                 time.sleep(backoff * (attempt + 1))
                 continue
             return resp, elapsed, ""
+        except requests.exceptions.SSLError as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            host = (urlparse(url).hostname or "").lower()
+            # หากโดเมนย่อยหน่วยงาน (.moph.go.th) มี SSL chain ไม่ครบ ให้ลองเชื่อมต่อแบบผ่อนผันในรอบถัดไป
+            if verify_override is None and host.endswith(".moph.go.th"):
+                verify_override = False
+                continue
+            if attempt < max_retries - 1:
+                time.sleep(backoff * (attempt + 1))
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
             if attempt < max_retries - 1:
@@ -351,21 +403,74 @@ def request_with_retry(
     return None, 0.0, last_err
 
 
-def check_ssl_days_left(url: str) -> Optional[int]:
+def inspect_ssl(url: str) -> Tuple[Optional[int], bool, str]:
+    """ตรวจ SSL พร้อมคืนค่า (จำนวนวันก่อนหมดอายุ, verify_ok, ข้อความ error)"""
     parsed = urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname:
-        return None
+        return None, True, ""
+    host = parsed.hostname
+    port = parsed.port or 443
     try:
         ctx = ssl.create_default_context()
-        with socket.create_connection((parsed.hostname, 443), timeout=8) as sock:
-            with ctx.wrap_socket(sock, server_hostname=parsed.hostname) as ssock:
+        with socket.create_connection((host, port), timeout=10) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
                 cert = ssock.getpeercert()
                 exp_dt = datetime.strptime(
                     cert["notAfter"], "%b %d %H:%M:%S %Y %Z"
                 ).replace(tzinfo=timezone.utc)
-                return (exp_dt - datetime.now(timezone.utc)).days
-    except Exception:
-        return None
+                return (exp_dt - datetime.now(timezone.utc)).days, True, ""
+    except ssl.SSLError as exc:
+        # กรณี SSL Chain ไม่สมบูรณ์ ให้ดึงใบรับรองแบบไม่ตรวจ Chain (ส่ง SNI ด้วย) แล้วอ่านวันหมดอายุผ่าน openssl
+        days_left = None
+        try:
+            unverified_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            unverified_ctx.check_hostname = False
+            unverified_ctx.verify_mode = ssl.CERT_NONE
+            with socket.create_connection((host, port), timeout=8) as sock:
+                with unverified_ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                    der = ssock.getpeercert(binary_form=True)
+                    if der:
+                        pem = ssl.DER_cert_to_PEM_cert(der)
+                        proc = subprocess.run(
+                            ["openssl", "x509", "-noout", "-enddate"],
+                            input=pem, text=True, capture_output=True, timeout=5,
+                        )
+                        if proc.returncode == 0 and "notAfter=" in proc.stdout:
+                            raw_date = proc.stdout.strip().split("notAfter=", 1)[1].strip()
+                            exp_dt = datetime.strptime(
+                                raw_date, "%b %d %H:%M:%S %Y %Z"
+                            ).replace(tzinfo=timezone.utc)
+                            days_left = (exp_dt - datetime.now(timezone.utc)).days
+        except Exception:
+            pass
+        return days_left, False, str(exc)
+    except Exception as exc:
+        return None, True, str(exc)
+
+
+def resolve_short_url(
+    session: requests.Session,
+    url: str,
+    cache: Dict[str, Tuple[str, int, str]],
+    lock: threading.Lock,
+    timeout: int = 12,
+) -> Tuple[str, int, str]:
+    with lock:
+        if url in cache:
+            return cache[url]
+    final_url, status, err = url, 0, ""
+    try:
+        resp = session.get(url, timeout=min(timeout, 12), allow_redirects=True, stream=True)
+        try:
+            final_url = resp.url or url
+            status = resp.status_code
+        finally:
+            resp.close()
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+    with lock:
+        cache[url] = (final_url, status, err)
+    return final_url, status, err
 
 
 def strip_allowed_phrases(text: str, allowed_phrases: List[str]) -> str:
@@ -410,20 +515,24 @@ def match_keyword(text_lower: str, kw: str) -> bool:
 def locate_hidden_keyword(soup: BeautifulSoup, kw: str, allowed_phrases: List[str]) -> Tuple[str, str]:
     for tag_name in ("script", "meta", "noscript", "template", "style", "a", "div", "span", "p"):
         for tag in soup.find_all(tag_name):
-            raw_tag = strip_allowed_phrases(str(tag), allowed_phrases)
+            raw_tag = strip_allowed_phrases(strip_code_hashes(str(tag)), allowed_phrases)
             if match_keyword(raw_tag.lower(), kw):
                 snippet = extract_snippet(raw_tag, kw, radius=45)
                 return f"ซ่อนในโค้ดหลังบ้าน {describe_tag_location(tag)}", snippet
-    raw_all = strip_allowed_phrases(str(soup), allowed_phrases)
+    raw_all = strip_allowed_phrases(strip_code_hashes(str(soup)), allowed_phrases)
     return "ซ่อนในซอร์สโค้ด HTML หลังบ้าน (ไม่แสดงผลหน้าเว็บปกติ)", extract_snippet(raw_all, kw, radius=45)
 
 
 def check_security_on_page(
+    session: requests.Session,
     site: Dict[str, Any],
     page_url: str,
     soup: BeautifulSoup,
     sec_rules: Dict[str, Any],
     whitelist: Dict[str, Any],
+    short_link_cache: Dict[str, Tuple[str, int, str]],
+    short_link_lock: threading.Lock,
+    timeout: int,
 ) -> List[Finding]:
     findings: List[Finding] = []
     owner = site.get("owner_default", "IT_INFRA")
@@ -432,9 +541,10 @@ def check_security_on_page(
     hidden_regexes = compile_regex_list(sec_rules.get("hidden_css_patterns") or [])
     suspicious_domain_rxs = compile_regex_list(sec_rules.get("suspicious_domains_regex") or [])
     dangerous_exts = tuple((sec_rules.get("dangerous_file_extensions") or []))
+    gambling_kws = sec_rules.get("gambling_keywords") or []
 
     keyword_groups = [
-        ("คำต้องห้ามเว็บพนัน", sec_rules.get("gambling_keywords") or []),
+        ("คำต้องห้ามเว็บพนัน", gambling_kws),
         ("คำต้องห้ามลามก/อนาจาร", sec_rules.get("nsfw_keywords") or []),
         ("คำต้องห้ามสแปม/หลอกลวง", sec_rules.get("spam_keywords") or []),
     ]
@@ -444,7 +554,7 @@ def check_security_on_page(
         t.decompose()
     visible_text = strip_allowed_phrases(visible_soup.get_text(" ", strip=True), allowed_phrases)
     visible_lower = visible_text.lower()
-    raw_html_clean = strip_allowed_phrases(str(soup), allowed_phrases)
+    raw_html_clean = strip_allowed_phrases(strip_code_hashes(str(soup)), allowed_phrases)
     raw_lower = raw_html_clean.lower()
 
     for label, kw_list in keyword_groups:
@@ -513,7 +623,7 @@ def check_security_on_page(
             ))
             break
 
-    base_hosts = host_variants(urlparse(site["base_url"]).hostname or "")
+    base_host = (urlparse(site["base_url"]).hostname or "").lower()
     perm_hosts = {h.lower() for h in (perm.get("url_hosts") or [])}
     for a in soup.find_all("a", href=True):
         href = (a.get("href") or "").strip()
@@ -546,32 +656,106 @@ def check_security_on_page(
             ))
             continue
 
-        if host not in base_hosts and host not in ignored_ext_domains:
-            if any(rx.search(host) for rx in suspicious_domain_rxs):
+        if is_same_org_host(host, base_host) or is_domain_in_set(host, ignored_ext_domains):
+            continue
+
+        # หากเป็นลิงก์ย่อ (เช่น bit.ly) ให้ตามไปดูปลายทางจริงก่อนตัดสินใจ (ลดแจ้งเตือนหลอกสำหรับลิงก์ราชการ)
+        if bare_domain(host) in SHORTENER_DOMAINS:
+            final_url, st_code, err_txt = resolve_short_url(
+                session, full_href, short_link_cache, short_link_lock, timeout=timeout
+            )
+            if err_txt:
+                continue
+            final_parsed = urlparse(final_url)
+            final_host = (final_parsed.hostname or "").lower()
+            final_path = final_parsed.path.lower()
+
+            if st_code >= 400 and final_host in SHORTENER_DOMAINS:
                 findings.append(Finding(
                     site_id=site["id"], site_name=site["name"],
-                    category="SECURITY",
-                    issue_type="ลิงก์โดเมนต้องสงสัย (ซ่อนหลังบ้าน)" if hidden_why else "ลิงก์โดเมนต้องสงสัย/ลิงก์ย่อ",
-                    severity="WARNING" if hidden_why else "CRITICAL",
-                    title=f"พบลิงก์ชี้ไปโดเมนต้องสงสัย '{host}'" + (" (ซ่อนในโค้ด)" if hidden_why else ""),
-                    explanation="พบลิงก์ที่ชี้ไปยังโดเมนภายนอกความเสี่ยงสูงหรือบริการย่อลิงก์ที่ปกปิดปลายทางจริง ซึ่งเสี่ยงต่อการพาผู้ใช้ไปเว็บไม่พึงประสงค์",
-                    location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}" | แท็ก: {describe_tag_location(a)}' + (f" | {hidden_why}" if hidden_why else ""),
-                    root_cause=f"โดเมนปลายทาง '{host}' ตรงกับกฎตรวจจับโดเมนความเสี่ยงสูง/ลิงก์ย่อ",
-                    page_url=page_url, target_url=full_href, owner=owner,
-                    action_tip="1) ตรวจสอบลิงก์ในหน้าต้นทาง (หากซ่อนให้กด Ctrl+U ค้นหาชื่อโดเมน) 2) หากเป็นลิงก์ราชการจริงให้เปลี่ยนเป็น URL เต็มแทนลิงก์ย่อ 3) หากไม่ใช่ให้ลบทิ้งทันที",
-                ))
-            elif host in perm_hosts:
-                findings.append(Finding(
-                    site_id=site["id"], site_name=site["name"],
-                    category="PAGE", issue_type="ลิงก์ติดหน้าล็อกอินภายนอก",
+                    category="PAGE", issue_type=f"ลิงก์ย่อเสีย (HTTP {st_code})",
                     severity="WARNING",
-                    title=f"พบลิงก์ชี้ไปยังหน้าล็อกอิน ({host})",
-                    explanation="ลิงก์นี้พาผู้ใช้งานไปยังหน้าล็อกอินของระบบภายนอก ทำให้ประชาชนทั่วไปเปิดดูเนื้อหาไม่ได้",
+                    title=f"ลิงก์ย่อ '{host}' เปิดไม่ได้ (HTTP {st_code})",
+                    explanation="ลิงก์ย่อที่แปะไว้บนหน้าเว็บหมดอายุหรือเปิดปลายทางไม่ได้",
                     location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}"',
-                    root_cause=f"ลิงก์ปลายทางชี้ไปยังโดเมนยืนยันตัวตน '{host}' โดยตรง",
+                    root_cause=f"ลิงก์ย่อ {full_href} ตอบกลับ HTTP {st_code}",
                     page_url=page_url, target_url=full_href, owner=owner,
-                    action_tip="1) แก้ไขลิงก์ที่ปุ่มดังกล่าวให้เป็นลิงก์สาธารณะ 2) หรือดาวน์โหลดเอกสารมาอัปโหลดขึ้นเว็บไซต์หน่วยงานโดยตรง",
+                    action_tip="แก้ไขลิงก์เป็น URL เต็มที่ใช้งานได้จริง หรือลบลิงก์ออกหากยกเลิกแล้ว",
                 ))
+                continue
+
+            if any(final_path.endswith(ext) for ext in dangerous_exts):
+                ext_found = Path(final_path).suffix
+                findings.append(Finding(
+                    site_id=site["id"], site_name=site["name"],
+                    category="SECURITY", issue_type="ลิงก์ย่อชี้ไปไฟล์อันตราย",
+                    severity="CRITICAL",
+                    title=f"ลิงก์ย่อ '{host}' พาไปยังไฟล์อันตราย ({ext_found})",
+                    explanation="ลิงก์ย่อถูกส่งต่อไปยังไฟล์โปรแกรมติดตั้งหรือสคริปต์ที่มีความเสี่ยงสูง",
+                    location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}" | ปลายทางจริง: {final_url}',
+                    root_cause=f"ลิงก์ย่อ {full_href} ส่งต่อไปยังไฟล์ความเสี่ยงสูง ({ext_found})",
+                    page_url=page_url, target_url=final_url, owner=owner,
+                    action_tip="ตรวจสอบและลบลิงก์นี้ออกจากหน้าเว็บทันทีหากไม่ได้เผยแพร่โดยหน่วยงาน",
+                ))
+            elif (
+                final_host
+                and not is_same_org_host(final_host, base_host)
+                and not is_domain_in_set(final_host, ignored_ext_domains)
+                and bare_domain(final_host) not in SHORTENER_DOMAINS
+            ):
+                if any(rx.search(final_host) for rx in suspicious_domain_rxs) or any(
+                    match_keyword(unquote(final_url).lower(), kw) for kw in gambling_kws
+                ):
+                    findings.append(Finding(
+                        site_id=site["id"], site_name=site["name"],
+                        category="SECURITY", issue_type="ลิงก์ย่อชี้ไปโดเมนต้องสงสัย",
+                        severity="CRITICAL",
+                        title=f"ลิงก์ย่อ '{host}' ส่งต่อไปยังโดเมนต้องสงสัย '{final_host}'",
+                        explanation="ลิงก์ย่อบนหน้าเว็บพาผู้ใช้งานไปยังปลายทางที่มีความเสี่ยงหรือเข้าข่ายเว็บไม่พึงประสงค์",
+                        location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}" | ปลายทางจริง: {final_url}',
+                        root_cause=f"ลิงก์ย่อ {full_href} ส่งต่อไปยัง '{final_host}' ซึ่งตรงกับกฎความปลอดภัย",
+                        page_url=page_url, target_url=final_url, owner=owner,
+                        action_tip="ลบลิงก์ออกจากหน้าเว็บทันทีและตรวจสอบผู้แก้ไขหน้าเว็บนี้",
+                    ))
+                elif final_host in perm_hosts:
+                    findings.append(Finding(
+                        site_id=site["id"], site_name=site["name"],
+                        category="PAGE", issue_type="ลิงก์ย่อติดหน้าล็อกอิน",
+                        severity="WARNING",
+                        title=f"ลิงก์ย่อ '{host}' พาไปยังหน้าล็อกอิน ({final_host})",
+                        explanation="ประชาชนคลิกลิงก์แล้วถูกดีดไปหน้าให้ล็อกอิน ไม่สามารถเข้าดูข้อมูลได้โดยตรง",
+                        location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}" | ปลายทางจริง: {final_url}',
+                        root_cause=f"ลิงก์ย่อส่งต่อไปยังหน้าล็อกอินของ {final_host}",
+                        page_url=page_url, target_url=full_href, owner=owner,
+                        action_tip="เปิดสิทธิ์เอกสาร/แบบฟอร์มปลายทางเป็นสาธารณะ (ทุกคนที่มีลิงก์ดูได้)",
+                    ))
+            continue
+
+        if any(rx.search(host) for rx in suspicious_domain_rxs):
+            findings.append(Finding(
+                site_id=site["id"], site_name=site["name"],
+                category="SECURITY",
+                issue_type="ลิงก์โดเมนต้องสงสัย (ซ่อนหลังบ้าน)" if hidden_why else "ลิงก์โดเมนต้องสงสัย",
+                severity="WARNING" if hidden_why else "CRITICAL",
+                title=f"พบลิงก์ชี้ไปโดเมนต้องสงสัย '{host}'" + (" (ซ่อนในโค้ด)" if hidden_why else ""),
+                explanation="พบลิงก์ที่ชี้ไปยังโดเมนภายนอกความเสี่ยงสูง ซึ่งอาจเสี่ยงต่อการพาผู้ใช้ไปเว็บไม่พึงประสงค์",
+                location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}" | แท็ก: {describe_tag_location(a)}' + (f" | {hidden_why}" if hidden_why else ""),
+                root_cause=f"โดเมนปลายทาง '{host}' ตรงกับกฎตรวจจับโดเมนความเสี่ยงสูง",
+                page_url=page_url, target_url=full_href, owner=owner,
+                action_tip="1) ตรวจสอบลิงก์ในหน้าต้นทาง (หากซ่อนให้กด Ctrl+U ค้นหาชื่อโดเมน) 2) หากไม่ใช่ลิงก์ที่หน่วยงานตั้งใจเผยแพร่ให้ลบทิ้งทันที",
+            ))
+        elif host in perm_hosts:
+            findings.append(Finding(
+                site_id=site["id"], site_name=site["name"],
+                category="PAGE", issue_type="ลิงก์ติดหน้าล็อกอินภายนอก",
+                severity="WARNING",
+                title=f"พบลิงก์ชี้ไปยังหน้าล็อกอิน ({host})",
+                explanation="ลิงก์นี้พาผู้ใช้งานไปยังหน้าล็อกอินของระบบภายนอก ทำให้ประชาชนทั่วไปเปิดดูเนื้อหาไม่ได้",
+                location_detail=f'ข้อความบนปุ่ม/ลิงก์: "{anchor_text}"',
+                root_cause=f"ลิงก์ปลายทางชี้ไปยังโดเมนยืนยันตัวตน '{host}' โดยตรง",
+                page_url=page_url, target_url=full_href, owner=owner,
+                action_tip="1) แก้ไขลิงก์ที่ปุ่มดังกล่าวให้เป็นลิงก์สาธารณะ 2) หรือดาวน์โหลดเอกสารมาอัปโหลดขึ้นเว็บไซต์หน่วยงานโดยตรง",
+            ))
 
     return findings
 
@@ -586,9 +770,9 @@ def check_file_integrity(
     sec_rules: Dict[str, Any],
 ) -> Tuple[bool, Optional[Finding]]:
     owner = site.get("owner_default", "IT_INFRA")
-    timeout = int(global_cfg.get("request_timeout_sec", 15))
+    timeout = int(global_cfg.get("request_timeout_sec", 30))
     max_retries = int(global_cfg.get("max_retries", 3))
-    backoff = float(global_cfg.get("retry_backoff_sec", 2))
+    backoff = float(global_cfg.get("retry_backoff_sec", 3))
     oversized_mb = float(global_cfg.get("oversized_file_mb", 50.0))
     loc_str = f'ข้อความบนลิงก์ดาวน์โหลด: "{anchor_text}"'
 
@@ -764,11 +948,12 @@ def check_cloaking(
     global_cfg: Dict[str, Any],
     sec_rules: Dict[str, Any],
     whitelist: Dict[str, Any],
+    verify_ssl: bool = True,
 ) -> List[Finding]:
     findings: List[Finding] = []
     base_url = site["base_url"]
     base_host = (urlparse(base_url).hostname or "").lower()
-    timeout = int(global_cfg.get("request_timeout_sec", 15))
+    timeout = int(global_cfg.get("request_timeout_sec", 30))
     uas = global_cfg.get("user_agents") or {}
     allowed_phrases = whitelist.get("allowed_context_phrases") or []
     gambling_kws = sec_rules.get("gambling_keywords") or []
@@ -783,7 +968,9 @@ def check_cloaking(
 
     for probe_name, headers in probes:
         try:
-            resp = requests.get(base_url, headers=headers, timeout=timeout, allow_redirects=True)
+            resp = requests.get(
+                base_url, headers=headers, timeout=timeout, allow_redirects=True, verify=verify_ssl
+            )
             final_host = (urlparse(resp.url).hostname or "").lower()
             if final_host and not is_same_org_host(final_host, base_host):
                 findings.append(Finding(
@@ -799,7 +986,7 @@ def check_cloaking(
                 ))
                 continue
 
-            cleaned_text = strip_allowed_phrases(resp.text, allowed_phrases)
+            cleaned_text = strip_allowed_phrases(strip_code_hashes(resp.text), allowed_phrases)
             cleaned_lower = cleaned_text.lower()
             hits = [kw for kw in gambling_kws if match_keyword(cleaned_lower, kw)]
             if hits:
@@ -844,7 +1031,7 @@ def check_and_collect_sitemap(
             continue
         seen_sitemaps.add(sm_url)
         try:
-            resp = session.get(sm_url, timeout=min(timeout, 12), allow_redirects=True)
+            resp = session.get(sm_url, timeout=min(timeout, 15), allow_redirects=True)
             if resp.status_code != 200 or "<loc>" not in resp.text.lower():
                 continue
             root = ET.fromstring(resp.text[:3 * 1024 * 1024].encode("utf-8", errors="ignore"))
@@ -902,10 +1089,12 @@ def fetch_and_inspect_page(
     ignored_urls: Set[str],
     ignored_url_rxs: List[re.Pattern],
     ignored_title_rxs: List[re.Pattern],
+    short_link_cache: Dict[str, Tuple[str, int, str]],
+    short_link_lock: threading.Lock,
 ) -> Dict[str, Any]:
-    timeout = int(global_cfg.get("request_timeout_sec", 15))
+    timeout = int(global_cfg.get("request_timeout_sec", 30))
     max_retries = int(global_cfg.get("max_retries", 3))
-    backoff = float(global_cfg.get("retry_backoff_sec", 2))
+    backoff = float(global_cfg.get("retry_backoff_sec", 3))
     slow_sec = float(global_cfg.get("slow_page_threshold_sec", 8.0))
     owner = site.get("owner_default", "IT_INFRA")
 
@@ -950,7 +1139,6 @@ def fetch_and_inspect_page(
         out["elapsed"] = elapsed
         out["final_host"] = (urlparse(resp.url).hostname or "").lower()
 
-        # หากปลายทางหลัง Redirect เป็นหน้า Demo / Whitelist ให้ข้ามไม่นับเป็นปัญหา
         if url != base_norm and is_ignored_url(resp.url, ignored_urls, ignored_url_rxs):
             out["skipped_demo"] = True
             return out
@@ -1007,7 +1195,6 @@ def fetch_and_inspect_page(
         soup = BeautifulSoup(raw_html, "html.parser")
         title_txt = re.sub(r"\s+", " ", (soup.title.get_text(" ", strip=True) if soup.title else "")).strip()
 
-        # หาก <title> ระบุชัดว่าเป็นหน้า Demo ให้ข้ามไม่ตรวจไฟล์และไม่นับเป็นปัญหา
         if url != base_norm and title_txt and any(rx.search(title_txt) for rx in ignored_title_rxs):
             out["skipped_demo"] = True
             return out
@@ -1032,7 +1219,12 @@ def fetch_and_inspect_page(
         base_tag = soup.find("base", href=True)
         link_base = urljoin(resp.url, (base_tag.get("href") or "").strip()) if base_tag else resp.url
 
-        out["findings"].extend(check_security_on_page(site, url, soup, sec_rules, whitelist))
+        out["findings"].extend(
+            check_security_on_page(
+                session, site, url, soup, sec_rules, whitelist,
+                short_link_cache, short_link_lock, timeout,
+            )
+        )
 
         effective_hosts = set(allowed_hosts)
         if out["final_host"] and (
@@ -1058,7 +1250,6 @@ def fetch_and_inspect_page(
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 continue
 
-            # ข้ามลิงก์/ไฟล์ที่เป็น Demo หรืออยู่ใน Whitelist
             if is_ignored_url(full_href, ignored_urls, ignored_url_rxs):
                 out["skipped_demo_links"] += 1
                 continue
@@ -1156,22 +1347,39 @@ def scan_site(
     max_scan_minutes = float(crawl_cfg.get("max_scan_minutes", 45))
     max_variants_per_path = int(crawl_cfg.get("max_variants_per_path", 50))
 
-    max_workers = int(global_cfg.get("max_workers", 12))
-    timeout = int(global_cfg.get("request_timeout_sec", 15))
+    max_workers = int(global_cfg.get("max_workers", 5))
+    timeout = int(global_cfg.get("request_timeout_sec", 30))
     owner = site.get("owner_default", "IT_INFRA")
-
-    desktop_ua = (global_cfg.get("user_agents") or {}).get("desktop", "DOH-Anamai-Watchdog/2.0")
-    session = create_session(desktop_ua, max_workers=max_workers)
 
     ignored_urls = {normalize_url(u) for u in (whitelist.get("ignored_urls") or [])}
     ignored_url_rxs = compile_regex_list(whitelist.get("ignored_url_patterns") or [])
     ignored_title_rxs = compile_regex_list(whitelist.get("ignored_page_title_patterns") or [])
 
-    # 1. ตรวจ SSL
+    # 1. ตรวจ SSL และตรวจว่าต้องเปิดโหมดผ่อนผัน SSL Chain หรือไม่
+    ssl_verify_ok = True
     if crawl_cfg.get("check_ssl", True):
         result.ssl_checked = 1
-        days_left = check_ssl_days_left(site["base_url"])
+        days_left, verify_ok, ssl_err = inspect_ssl(site["base_url"])
         result.ssl_days_left = days_left
+        ssl_verify_ok = verify_ok
+        if not verify_ok:
+            result.ssl_chain_incomplete = True
+            print(
+                f"[{site['id']}] พบปัญหา SSL Chain ไม่สมบูรณ์ ({ssl_err[:100]}) -> บันทึก WARNING และเปิดโหมดผ่อนผันเพื่อสแกนหน้าเว็บต่อ",
+                flush=True,
+            )
+            result.findings.append(Finding(
+                site_id=site["id"], site_name=site["name"],
+                category="PERF_SSL", issue_type="ใบรับรอง SSL ไม่ครบห่วงโซ่",
+                severity="WARNING",
+                title="ใบรับรอง SSL ติดตั้งไม่ครบห่วงโซ่ (ขาด Intermediate Certificate)",
+                explanation="เบราว์เซอร์ทั่วไปอาจเปิดดูเว็บได้ปกติ แต่โปรแกรมตรวจสอบ ระบบ API หรืออุปกรณ์บางรุ่นจะแจ้งเตือนไม่ปลอดภัยและเชื่อมต่อไม่ได้ (ระบบตรวจสอบได้เปิดโหมดผ่อนผันชั่วคราวเพื่อสแกนหน้าเว็บต่อให้แล้ว)",
+                location_detail=f"โดเมนหลัก: {urlparse(site['base_url']).hostname}" + (f" | อายุใบรับรองเหลือ {days_left} วัน" if days_left is not None else ""),
+                root_cause=f"SSLCertVerificationError: {ssl_err[:180]}",
+                page_url=site["base_url"], owner="IT_INFRA",
+                action_tip="แจ้งผู้ดูแลเซิร์ฟเวอร์ (IT Infra) ติดตั้ง Intermediate Certificate (Full Chain) ให้ครบถ้วนบน Web Server (เช่น Apache / Nginx / IIS)",
+            ))
+
         warn_days = int(sec_rules.get("ssl_warning_days", 30))
         if days_left is not None and days_left <= warn_days:
             result.findings.append(Finding(
@@ -1185,6 +1393,11 @@ def scan_site(
                 page_url=site["base_url"], owner="IT_INFRA",
                 action_tip="แจ้งทีมโครงสร้างพื้นฐาน (IT Infra) ดำเนินการต่ออายุและติดตั้งใบรับรอง SSL ก่อนวันหมดอายุ",
             ))
+
+    desktop_ua = (global_cfg.get("user_agents") or {}).get("desktop", "DOH-Anamai-Watchdog/2.0")
+    session = create_session(desktop_ua, max_workers=max_workers, verify_ssl=ssl_verify_ok)
+    short_link_cache: Dict[str, Tuple[str, int, str]] = {}
+    short_link_lock = threading.Lock()
 
     # 2. เตรียมคิวและดึง URL เพิ่มเติมจาก sitemap.xml
     base_norm = normalize_url(site["base_url"])
@@ -1228,7 +1441,7 @@ def scan_site(
     limit_pages_txt = "ไม่จำกัด" if max_pages <= 0 else f"{max_pages} หน้า"
     limit_depth_txt = "ไม่จำกัด" if max_depth <= 0 else f"ลึก {max_depth}"
     print(
-        f"[{site['id']}] เริ่มสแกน {site['base_url']} (หน้า={limit_pages_txt}, ระดับ={limit_depth_txt}, workers={max_workers})",
+        f"[{site['id']}] เริ่มสแกน {site['base_url']} (หน้า={limit_pages_txt}, ระดับ={limit_depth_txt}, workers={max_workers}, ssl_verify={ssl_verify_ok})",
         flush=True,
     )
 
@@ -1262,6 +1475,7 @@ def scan_site(
                     session, site, u, d, p_u, a_t, base_norm, base_hostname, allowed_hosts,
                     global_cfg, sec_rules, whitelist,
                     ignored_urls, ignored_url_rxs, ignored_title_rxs,
+                    short_link_cache, short_link_lock,
                 )
                 for (u, d, p_u, a_t) in batch
             ]
@@ -1347,10 +1561,11 @@ def scan_site(
                 action_tip="1) ตรวจสอบแถบเมนูหน้าแรกของเว็บไซต์ 2) หากมีการเปลี่ยนชื่อเมนูอย่างเป็นทางการให้อัปเดตในไฟล์ config/sites.yaml",
             ))
 
-    # 4. ตรวจไฟล์เอกสารทั้งหมดแบบ Parallel
+    # 4. ตรวจไฟล์เอกสารทั้งหมดแบบ Parallel (จำกัด workers เพื่อไม่ให้เซิร์ฟเวอร์ timeout)
     if crawl_cfg.get("check_files", True) and discovered_files:
-        print(f"[{site['id']}] กำลังตรวจไฟล์เอกสารทั้งหมด {len(discovered_files)} ไฟล์ ...", flush=True)
-        with ThreadPoolExecutor(max_workers=max(6, min(12, max_workers))) as ex:
+        file_workers = max(2, min(4, max_workers))
+        print(f"[{site['id']}] กำลังตรวจไฟล์เอกสารทั้งหมด {len(discovered_files)} ไฟล์ (workers={file_workers}) ...", flush=True)
+        with ThreadPoolExecutor(max_workers=file_workers) as ex:
             futs = {
                 ex.submit(
                     check_file_integrity,
@@ -1368,7 +1583,9 @@ def scan_site(
 
     # 5. ตรวจ Cloaking
     if crawl_cfg.get("check_cloaking", False):
-        result.findings.extend(check_cloaking(site, global_cfg, sec_rules, whitelist))
+        result.findings.extend(
+            check_cloaking(site, global_cfg, sec_rules, whitelist, verify_ssl=ssl_verify_ok)
+        )
 
     # 6. Self-Check
     min_pages = int(site.get("min_expected_pages", 1))
@@ -1497,7 +1714,12 @@ def build_email_html(
     site_rows = []
     for s in site_results:
         bg, fg, st_label = status_styles.get(s.status, ("#f1f5f9", "#334155", s.status))
-        ssl_txt = f"{s.ssl_days_left} วัน" if s.ssl_days_left is not None else "-"
+        if s.ssl_days_left is not None:
+            ssl_txt = f"{s.ssl_days_left} วัน" + (" (Chain!)" if s.ssl_chain_incomplete else "")
+        elif s.ssl_chain_incomplete:
+            ssl_txt = "Chain!"
+        else:
+            ssl_txt = "-"
         spd_txt = f"{s.avg_response_sec:.2f}s" if s.avg_response_sec is not None else "-"
         dur_txt = f"{s.scan_duration_sec:.0f}s"
         note_limit = ' <span style="color:#b45309;font-size:10px;">(ตัดรอบตามเวลา)</span>' if s.stopped_by_time_limit else ""
