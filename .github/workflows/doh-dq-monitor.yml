@@ -1,61 +1,62 @@
-name: DOH DQ Monitor (Phase 1)
+name: DOH Website Security Monitor
 
 on:
   schedule:
-    # 00:30 UTC = 07:30 น. เวลาประเทศไทย
-    - cron: "30 0 * * *"
+    # 07:30 น. เวลาประเทศไทย (UTC+7) = 00:30 UTC
+    - cron: '30 0 * * *'
   workflow_dispatch:
     inputs:
       sites:
-        description: "ระบุ site_id (เช่น main_web หรือเว้นว่างเพื่อตรวจครบทุกเว็บที่เปิดใช้งาน)"
+        description: 'เว็บไซต์ที่ต้องการตรวจ (เว้นว่าง = ตรวจทุกเว็บ เช่น doh_main หรือ doh_datacenter)'
         required: false
-        default: ""
-      dry_run:
-        description: "ทดสอบรันโดยไม่ส่งอีเมล (true/false)"
+        default: ''
+      skip_email:
+        description: 'ข้ามการส่งอีเมล (true/false)'
         required: false
-        default: "false"
-        type: choice
-        options:
-          - "false"
-          - "true"
+        default: 'false'
 
 jobs:
-  monitor-phase1:
-    runs-on: ubuntu-latest
-    timeout-minutes: 150
+  monitor:
+    runs-on: self-hosted
+    timeout-minutes: 25
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
       - name: Install dependencies
         run: |
+          python --version
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install -r requirements.txt
 
-      - name: Run DOH DQ Monitor (Phase 1)
+      - name: Run DOH Security Monitor
         env:
-          GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          GMAIL_RECEIVER: ${{ secrets.GMAIL_RECEIVER }}
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: |
-          ARGS=""
-          if [ -n "${{ inputs.sites }}" ]; then
-            ARGS="$ARGS --sites ${{ inputs.sites }}"
-          fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            ARGS="$ARGS --dry-run"
-          fi
-          python src/phase1_monitor.py $ARGS
+          $argsList = @("run_monitor.py")
+          if ("${{ github.event.inputs.sites }}" -ne "") {
+            $argsList += "--sites"
+            $argsList += ("${{ github.event.inputs.sites }}".Trim() -split "\s+")
+          }
+          if ("${{ github.event.inputs.skip_email }}" -eq "true") {
+            $argsList += "--no-email"
+          }
+          Write-Host "Running: python $($argsList -join ' ')"
+          python @argsList
 
-      - name: Upload scan reports (Artifacts)
+      - name: Upload scan report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: doh-dq-monitor-report-${{ github.run_number }}
-          path: reports/
+          name: doh-monitor-report-${{ github.run_number }}
+          path: |
+            reports/
+            logs/
           retention-days: 30
