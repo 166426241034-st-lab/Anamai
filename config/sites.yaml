@@ -1,10 +1,10 @@
 global:
   project_name: "ระบบตรวจสอบคุณภาพเว็บไซต์อัตโนมัติ (DOH Anamai Watchdog)"
   organization: "กรมอนามัย กระทรวงสาธารณสุข"
-  max_workers: 12
-  request_timeout_sec: 15
+  max_workers: 5                 # ลดจาก 12 เหลือ 5 เพื่อกันเซิร์ฟเวอร์ตอบไม่ทัน (ลด ReadTimeout)
+  request_timeout_sec: 30        # เพิ่มจาก 15 เป็น 30 วินาที
   max_retries: 3
-  retry_backoff_sec: 2
+  retry_backoff_sec: 3
   slow_page_threshold_sec: 8.0
   oversized_file_mb: 50.0
   user_agents:
