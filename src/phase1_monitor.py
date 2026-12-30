@@ -38,6 +38,7 @@ THAI_MONTHS = [
     "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.",
 ]
 SEVERITY_ORDER = {"CRITICAL": 0, "WARNING": 1, "INFO": 2}
+CATEGORY_ORDER = {"SECURITY": 0, "PAGE": 1, "FILE": 2, "PERF_SSL": 3}
 
 DOC_EXTENSIONS = (
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".rar", ".csv"
@@ -108,6 +109,41 @@ def normalize_url(url: str) -> str:
             query = ""
         return p._replace(netloc=p.netloc.lower(), path=path, query=query).geturl()
     return clean
+
+
+def compile_regex_list(patterns: List[str]) -> List[re.Pattern]:
+    compiled: List[re.Pattern] = []
+    for pat in patterns or []:
+        if not pat:
+            continue
+        try:
+            compiled.append(re.compile(pat, re.I))
+        except re.error as exc:
+            print(f"[WARN] ข้าม Regex ที่รูปแบบไม่ถูกต้อง '{pat}': {exc}", flush=True)
+    return compiled
+
+
+def is_ignored_url(
+    url: str,
+    ignored_urls: Set[str],
+    ignored_url_rxs: List[re.Pattern],
+) -> bool:
+    norm = normalize_url(url)
+    if norm in ignored_urls:
+        return True
+    unquoted = unquote(norm)
+    return any(rx.search(norm) or rx.search(unquoted) for rx in ignored_url_rxs)
+
+
+def finding_sort_key(f: "Finding") -> Tuple[int, int, int, str]:
+    # ดันหมวด SECURITY (เว็บพนัน/โดเมนต้องสงสัย/Cloaking) ขึ้นบนสุดของอีเมลเสมอ
+    sec_priority = 0 if f.category == "SECURITY" else 1
+    return (
+        sec_priority,
+        SEVERITY_ORDER.get(f.severity, 9),
+        CATEGORY_ORDER.get(f.category, 9),
+        f.site_id,
+    )
 
 
 def extract_snippet(text: str, keyword: str, radius: int = 55) -> str:
@@ -226,6 +262,7 @@ class SiteResult:
     pages_ok: int = 0
     files_checked: int = 0
     files_ok: int = 0
+    skipped_demo_items: int = 0
     ssl_checked: int = 0
     ssl_days_left: Optional[int] = None
     avg_response_sec: Optional[float] = None
@@ -392,8 +429,8 @@ def check_security_on_page(
     owner = site.get("owner_default", "IT_INFRA")
     allowed_phrases = whitelist.get("allowed_context_phrases") or []
     ignored_ext_domains = {d.lower() for d in (whitelist.get("ignored_domains_for_external_check") or [])}
-    hidden_regexes = [re.compile(p, re.I) for p in (sec_rules.get("hidden_css_patterns") or [])]
-    suspicious_domain_rxs = [re.compile(p, re.I) for p in (sec_rules.get("suspicious_domains_regex") or [])]
+    hidden_regexes = compile_regex_list(sec_rules.get("hidden_css_patterns") or [])
+    suspicious_domain_rxs = compile_regex_list(sec_rules.get("suspicious_domains_regex") or [])
     dangerous_exts = tuple((sec_rules.get("dangerous_file_extensions") or []))
 
     keyword_groups = [
@@ -862,6 +899,9 @@ def fetch_and_inspect_page(
     global_cfg: Dict[str, Any],
     sec_rules: Dict[str, Any],
     whitelist: Dict[str, Any],
+    ignored_urls: Set[str],
+    ignored_url_rxs: List[re.Pattern],
+    ignored_title_rxs: List[re.Pattern],
 ) -> Dict[str, Any]:
     timeout = int(global_cfg.get("request_timeout_sec", 15))
     max_retries = int(global_cfg.get("max_retries", 3))
@@ -873,6 +913,8 @@ def fetch_and_inspect_page(
         "url": url,
         "depth": depth,
         "ok": False,
+        "skipped_demo": False,
+        "skipped_demo_links": 0,
         "elapsed": None,
         "landing_text": "",
         "findings": [],
@@ -908,6 +950,11 @@ def fetch_and_inspect_page(
         out["elapsed"] = elapsed
         out["final_host"] = (urlparse(resp.url).hostname or "").lower()
 
+        # หากปลายทางหลัง Redirect เป็นหน้า Demo / Whitelist ให้ข้ามไม่นับเป็นปัญหา
+        if url != base_norm and is_ignored_url(resp.url, ignored_urls, ignored_url_rxs):
+            out["skipped_demo"] = True
+            return out
+
         if resp.status_code >= 400:
             code_desc = {
                 404: "ไม่พบหน้าเว็บนี้ในระบบ (Page Not Found)",
@@ -932,22 +979,9 @@ def fetch_and_inspect_page(
             ))
             return out
 
-        out["ok"] = True
-        if elapsed > slow_sec:
-            out["findings"].append(Finding(
-                site_id=site["id"], site_name=site["name"],
-                category="PERF_SSL", issue_type="หน้าเว็บโหลดช้า",
-                severity="WARNING",
-                title=f"หน้าเว็บโหลดช้ากว่ามาตรฐาน ({elapsed:.2f} วินาที)",
-                explanation="หน้าเว็บเปิดได้แต่ใช้เวลารอนานเกินเกณฑ์ อาจทำให้ประชาชนปิดหน้าเว็บหนีหรือใช้งานบนมือถือติดขัด",
-                location_detail=f"เวลาตอบสนองจริง: {elapsed:.2f} วินาที (เกณฑ์มาตรฐานไม่เกิน {slow_sec:.1f} วินาที)",
-                root_cause=f"เซิร์ฟเวอร์ตอบสนองช้ากว่าเกณฑ์ {elapsed - slow_sec:.2f} วินาที",
-                page_url=url, owner=owner,
-                action_tip="1) ตรวจสอบขนาดรูปภาพหรือไฟล์สื่อขนาดใหญ่ในหน้านี้ 2) ตรวจสอบความเร็วคิวรีฐานข้อมูลและการตั้งค่าแคช (Cache) บนเซิร์ฟเวอร์",
-            ))
-
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if ctype and "html" not in ctype and "xhtml" not in ctype:
+            out["ok"] = True
             if url == base_norm:
                 out["diag"] = {
                     "status_code": resp.status_code,
@@ -966,19 +1000,38 @@ def fetch_and_inspect_page(
                 }
             return out
 
-        # แก้ปัญหาเซิร์ฟเวอร์ไม่ส่ง charset หรือส่งเป็น ISO-8859-1 ทำให้ภาษาไทยเพี้ยน
         if "charset=" not in ctype or (resp.encoding or "").lower() in ("iso-8859-1", "latin-1"):
             resp.encoding = resp.apparent_encoding or "utf-8"
 
         raw_html = resp.text or ""
         soup = BeautifulSoup(raw_html, "html.parser")
+        title_txt = re.sub(r"\s+", " ", (soup.title.get_text(" ", strip=True) if soup.title else "")).strip()
+
+        # หาก <title> ระบุชัดว่าเป็นหน้า Demo ให้ข้ามไม่ตรวจไฟล์และไม่นับเป็นปัญหา
+        if url != base_norm and title_txt and any(rx.search(title_txt) for rx in ignored_title_rxs):
+            out["skipped_demo"] = True
+            return out
+
+        out["ok"] = True
+        if elapsed > slow_sec:
+            out["findings"].append(Finding(
+                site_id=site["id"], site_name=site["name"],
+                category="PERF_SSL", issue_type="หน้าเว็บโหลดช้า",
+                severity="WARNING",
+                title=f"หน้าเว็บโหลดช้ากว่ามาตรฐาน ({elapsed:.2f} วินาที)",
+                explanation="หน้าเว็บเปิดได้แต่ใช้เวลารอนานเกินเกณฑ์ อาจทำให้ประชาชนปิดหน้าเว็บหนีหรือใช้งานบนมือถือติดขัด",
+                location_detail=f"เวลาตอบสนองจริง: {elapsed:.2f} วินาที (เกณฑ์มาตรฐานไม่เกิน {slow_sec:.1f} วินาที)",
+                root_cause=f"เซิร์ฟเวอร์ตอบสนองช้ากว่าเกณฑ์ {elapsed - slow_sec:.2f} วินาที",
+                page_url=url, owner=owner,
+                action_tip="1) ตรวจสอบขนาดรูปภาพหรือไฟล์สื่อขนาดใหญ่ในหน้านี้ 2) ตรวจสอบความเร็วคิวรีฐานข้อมูลและการตั้งค่าแคช (Cache) บนเซิร์ฟเวอร์",
+            ))
+
         if url == base_norm:
             out["landing_text"] = soup.get_text(" ", strip=True)
 
         base_tag = soup.find("base", href=True)
         link_base = urljoin(resp.url, (base_tag.get("href") or "").strip()) if base_tag else resp.url
 
-        # ตรวจความปลอดภัยและ Error บนหน้า
         out["findings"].extend(check_security_on_page(site, url, soup, sec_rules, whitelist))
 
         effective_hosts = set(allowed_hosts)
@@ -1004,6 +1057,12 @@ def fetch_and_inspect_page(
                 continue
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 continue
+
+            # ข้ามลิงก์/ไฟล์ที่เป็น Demo หรืออยู่ใน Whitelist
+            if is_ignored_url(full_href, ignored_urls, ignored_url_rxs):
+                out["skipped_demo_links"] += 1
+                continue
+
             path_l = parsed.path.lower()
             host_l = parsed.hostname.lower()
             a_txt = describe_anchor(a)
@@ -1022,12 +1081,11 @@ def fetch_and_inspect_page(
                 other_host_links += 1
                 other_hosts_counter[host_l] += 1
 
-        # ตรวจ client-side redirect / iframe เมื่อหน้าแรกหรือหน้าที่มีลิงก์น้อยมาก (Splash / Redirect page)
         meta_redir, js_redir = detect_client_redirect(soup, link_base)
         iframe_srcs: List[str] = []
         if url == base_norm or len(a_tags) <= 5:
             for label, cand in (("[Meta Refresh]", meta_redir), ("[JS Redirect]", js_redir)):
-                if not cand:
+                if not cand or is_ignored_url(cand, ignored_urls, ignored_url_rxs):
                     continue
                 try:
                     c_host = (urlparse(cand).hostname or "").lower()
@@ -1048,6 +1106,9 @@ def fetch_and_inspect_page(
                     ifr_host = (urlparse(full_ifr).hostname or "").lower()
                 except ValueError:
                     continue
+                if is_ignored_url(full_ifr, ignored_urls, ignored_url_rxs):
+                    out["skipped_demo_links"] += 1
+                    continue
                 iframe_srcs.append(full_ifr)
                 if ifr_host and is_same_org_host(ifr_host, base_hostname):
                     if ifr_host not in effective_hosts:
@@ -1056,7 +1117,6 @@ def fetch_and_inspect_page(
                     out["child_pages"].append((full_ifr, "[iframe]"))
 
         if url == base_norm:
-            title_txt = re.sub(r"\s+", " ", (soup.title.get_text(" ", strip=True) if soup.title else "")).strip()
             vis_preview = re.sub(r"\s+", " ", soup.get_text(" ", strip=True)).strip()
             body_preview = (vis_preview[:220] if vis_preview else re.sub(r"\s+", " ", raw_html).strip()[:220])
             out["diag"] = {
@@ -1102,7 +1162,10 @@ def scan_site(
 
     desktop_ua = (global_cfg.get("user_agents") or {}).get("desktop", "DOH-Anamai-Watchdog/2.0")
     session = create_session(desktop_ua, max_workers=max_workers)
+
     ignored_urls = {normalize_url(u) for u in (whitelist.get("ignored_urls") or [])}
+    ignored_url_rxs = compile_regex_list(whitelist.get("ignored_url_patterns") or [])
+    ignored_title_rxs = compile_regex_list(whitelist.get("ignored_page_title_patterns") or [])
 
     # 1. ตรวจ SSL
     if crawl_cfg.get("check_ssl", True):
@@ -1123,7 +1186,7 @@ def scan_site(
                 action_tip="แจ้งทีมโครงสร้างพื้นฐาน (IT Infra) ดำเนินการต่ออายุและติดตั้งใบรับรอง SSL ก่อนวันหมดอายุ",
             ))
 
-    # 2. เตรียมคิวและดึง URL เพิ่มเติมจาก sitemap.xml (เผื่อเว็บใช้ JS เมนูหรือหน้า Splash)
+    # 2. เตรียมคิวและดึง URL เพิ่มเติมจาก sitemap.xml
     base_norm = normalize_url(site["base_url"])
     base_hostname = (urlparse(base_norm).hostname or "").lower()
     allowed_hosts = host_variants(base_hostname)
@@ -1143,7 +1206,10 @@ def scan_site(
         )
         result.findings.extend(sm_findings)
         for u in sm_urls:
-            if u in visited or u in ignored_urls:
+            if u in visited:
+                continue
+            if is_ignored_url(u, ignored_urls, ignored_url_rxs):
+                result.skipped_demo_items += 1
                 continue
             p = urlparse(u)
             if any(p.path.lower().endswith(ext) for ext in DOC_EXTENSIONS):
@@ -1182,7 +1248,8 @@ def scan_site(
             batch = []
             while queue and len(batch) < batch_limit:
                 item = queue.popleft()
-                if item[0] in ignored_urls:
+                if item[0] != base_norm and is_ignored_url(item[0], ignored_urls, ignored_url_rxs):
+                    result.skipped_demo_items += 1
                     continue
                 batch.append(item)
 
@@ -1194,12 +1261,18 @@ def scan_site(
                     fetch_and_inspect_page,
                     session, site, u, d, p_u, a_t, base_norm, base_hostname, allowed_hosts,
                     global_cfg, sec_rules, whitelist,
+                    ignored_urls, ignored_url_rxs, ignored_title_rxs,
                 )
                 for (u, d, p_u, a_t) in batch
             ]
 
             for fut in as_completed(futs):
                 page_res = fut.result()
+                result.skipped_demo_items += page_res.get("skipped_demo_links", 0)
+                if page_res.get("skipped_demo"):
+                    result.skipped_demo_items += 1
+                    continue
+
                 result.pages_scanned += 1
                 if page_res["elapsed"] is not None:
                     response_times.append(page_res["elapsed"])
@@ -1227,6 +1300,9 @@ def scan_site(
                 result.findings.extend(page_res["findings"])
 
                 for f_url, f_anchor in page_res["child_files"]:
+                    if is_ignored_url(f_url, ignored_urls, ignored_url_rxs):
+                        result.skipped_demo_items += 1
+                        continue
                     if f_url not in discovered_files:
                         if max_files <= 0 or len(discovered_files) < max_files:
                             discovered_files[f_url] = (page_res["url"], f_anchor)
@@ -1234,7 +1310,10 @@ def scan_site(
                 next_depth = page_res["depth"] + 1
                 if max_depth <= 0 or next_depth <= max_depth:
                     for c_url, c_anchor in page_res["child_pages"]:
-                        if c_url in visited or c_url in ignored_urls:
+                        if c_url in visited:
+                            continue
+                        if is_ignored_url(c_url, ignored_urls, ignored_url_rxs):
+                            result.skipped_demo_items += 1
                             continue
                         parsed_c = urlparse(c_url)
                         if parsed_c.query and max_variants_per_path > 0:
@@ -1248,7 +1327,7 @@ def scan_site(
             if result.pages_scanned % 50 < len(batch):
                 print(
                     f"[{site['id']}] ความคืบหน้า: สแกนแล้ว {result.pages_scanned} หน้า "
-                    f"(รอคิว {len(queue)} หน้า | พบไฟล์ {len(discovered_files)} ไฟล์)",
+                    f"(รอคิว {len(queue)} หน้า | พบไฟล์ {len(discovered_files)} ไฟล์ | ข้าม Demo {result.skipped_demo_items})",
                     flush=True,
                 )
 
@@ -1291,7 +1370,7 @@ def scan_site(
     if crawl_cfg.get("check_cloaking", False):
         result.findings.extend(check_cloaking(site, global_cfg, sec_rules, whitelist))
 
-    # 6. Self-Check (แนบผลวินิจฉัยหน้าแรกให้เห็นชัดทันทีในการ์ดรายงาน)
+    # 6. Self-Check
     min_pages = int(site.get("min_expected_pages", 1))
     if result.pages_ok < min_pages:
         result.status = "SCAN_FAILED"
@@ -1330,7 +1409,7 @@ def scan_site(
     deduped: Dict[str, Finding] = {}
     for f in result.findings:
         deduped.setdefault(f.dedup_key, f)
-    result.findings = sorted(deduped.values(), key=lambda x: (SEVERITY_ORDER.get(x.severity, 9), x.category))
+    result.findings = sorted(deduped.values(), key=finding_sort_key)
 
     if response_times:
         result.avg_response_sec = sum(response_times) / len(response_times)
@@ -1348,6 +1427,7 @@ def scan_site(
         f"[{site['id']}] เสร็จสิ้น ({result.scan_duration_sec:.1f}s): สถานะ={result.status} "
         f"| หน้า={result.pages_ok}/{result.pages_scanned} "
         f"| ไฟล์={result.files_ok}/{result.files_checked} "
+        f"| ข้าม Demo={result.skipped_demo_items} "
         f"| CRITICAL={result.critical_count} WARNING={result.warning_count}",
         flush=True,
     )
@@ -1363,13 +1443,14 @@ def build_email_html(
     max_cards: Optional[int] = 80,
 ) -> str:
     all_findings = [f for s in site_results for f in s.findings]
-    all_findings.sort(key=lambda x: (SEVERITY_ORDER.get(x.severity, 9), x.category, x.site_id))
+    all_findings.sort(key=finding_sort_key)
 
     total_pages = sum(s.pages_scanned for s in site_results)
     ok_pages = sum(s.pages_ok for s in site_results)
     total_files = sum(s.files_checked for s in site_results)
     ok_files = sum(s.files_ok for s in site_results)
     total_ssl = sum(s.ssl_checked for s in site_results)
+    total_skipped_demo = sum(s.skipped_demo_items for s in site_results)
 
     total_checked = total_pages + total_files
     total_ok = ok_pages + ok_files
@@ -1387,22 +1468,24 @@ def build_email_html(
         ("SECURITY", "ความมั่นคงปลอดภัย", ok_pages, max(0, ok_pages - cat_issues.get("SECURITY", 0)), cat_issues.get("SECURITY", 0)),
     ]
 
+    skip_note = f" • ข้ามหน้า/ไฟล์ Demo {total_skipped_demo:,} รายการ" if total_skipped_demo > 0 else ""
+
     if scan_failed:
         banner_bg, banner_border, banner_fg = "#fef2f2", "#dc2626", "#991b1b"
-        banner_title = f"การสแกนไม่สมบูรณ์ (พบจุดผิดปกติระดับวิกฤต {crit_total} รายการ)"
-        banner_sub = f"กวาดได้เพียง {total_pages:,} หน้าเว็บ / {total_files:,} ไฟล์แนบ (ต่ำกว่าเกณฑ์ขั้นต่ำ) กรุณาดูผลวินิจฉัยหน้าแรกในการ์ดปัญหาด้านล่าง"
+        banner_title = f"การสแกนไม่สมบูรณ์ในบางพอร์ทัล (พบจุดผิดปกติระดับวิกฤต {crit_total} รายการ)"
+        banner_sub = f"ตรวจแล้ว {total_pages:,} หน้าเว็บ / {total_files:,} ไฟล์แนบ{skip_note} กรุณาดูผลวินิจฉัยในการ์ดปัญหาด้านล่าง"
     elif crit_total > 0:
         banner_bg, banner_border, banner_fg = "#fef2f2", "#dc2626", "#991b1b"
         banner_title = f"พบจุดผิดปกติระดับวิกฤต {crit_total} รายการ (รวมทั้งหมด {total_issues} รายการ)"
-        banner_sub = f"จากการตรวจสอบทั้งหมด {total_checked:,} รายการ (อัตราความพร้อมใช้งาน {uptime_pct:.2f}%) กรุณาตรวจสอบและดำเนินการแก้ไขโดยด่วน"
+        banner_sub = f"จากการตรวจสอบทั้งหมด {total_checked:,} รายการ (ความพร้อมใช้งาน {uptime_pct:.2f}%{skip_note}) กรุณาตรวจสอบและดำเนินการแก้ไขโดยด่วน"
     elif warn_total > 0:
         banner_bg, banner_border, banner_fg = "#fffbeb", "#d97706", "#92400e"
         banner_title = f"พบข้อควรระวัง {warn_total} รายการ จากการตรวจสอบทั้งหมด {total_checked:,} รายการ"
-        banner_sub = f"ภาพรวมระบบพร้อมใช้งาน {uptime_pct:.2f}% แนะนำให้ตรวจสอบรายการแจ้งเตือนด้านล่างเพื่อปรับปรุงคุณภาพเว็บไซต์"
+        banner_sub = f"ภาพรวมระบบพร้อมใช้งาน {uptime_pct:.2f}%{skip_note} แนะนำให้ตรวจสอบรายการแจ้งเตือนด้านล่าง"
     else:
         banner_bg, banner_border, banner_fg = "#ecfdf5", "#059669", "#065f46"
         banner_title = f"ทุกระบบพร้อมใช้งานปกติ 100% (ตรวจครบ {total_checked:,} รายการ)"
-        banner_sub = "ไม่พบลิงก์เสีย ไฟล์เสียหาย ปัญหาความเร็ว หรือความเสี่ยงด้านความมั่นคงปลอดภัย"
+        banner_sub = f"ไม่พบลิงก์เสีย ไฟล์เสียหาย ปัญหาความเร็ว หรือความเสี่ยงด้านความมั่นคงปลอดภัย{skip_note}"
 
     status_styles = {
         "PASS": ("#ecfdf5", "#065f46", "ปกติ (PASS)"),
@@ -1438,7 +1521,7 @@ def build_email_html(
 
     def _cat_box(cat_key: str, label: str, total_n: int, ok_n: int, err_n: int) -> str:
         _, accent, _ = CATEGORY_META.get(cat_key, (label, "#334155", "#f8fafc"))
-        if cat_key == "PAGE" and scan_failed:
+        if cat_key == "PAGE" and scan_failed and err_n == 0:
             pill = '<span style="background:#fef2f2; color:#b91c1c; font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px;">สแกนไม่สมบูรณ์</span>'
         elif err_n > 0:
             pill = f'<span style="background:#fef2f2; color:#b91c1c; font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px;">พบปัญหา {err_n:,}</span>'
@@ -1473,7 +1556,7 @@ def build_email_html(
       </table>
     """
 
-    if scan_failed:
+    if scan_failed and all(s.status == "SCAN_FAILED" for s in site_results):
         kpi4_html = """
           <div style="background:#fef2f2; border:1px solid #fecaca; border-radius:10px; padding:12px 8px; text-align:center;">
             <div style="font-size:11.5px; color:#991b1b;">ความพร้อมใช้งาน</div>
@@ -1559,7 +1642,7 @@ def build_email_html(
         remain = len(all_findings) - max_cards
         truncated_note = f"""
           <div style="background:#f8fafc; border:1px dashed #94a3b8; border-radius:10px; padding:12px 16px; text-align:center; font-size:12.5px; color:#334155;">
-            แสดงรายละเอียดในอีเมล {max_cards} รายการแรก (ยังมีอีก <strong>{remain:,}</strong> รายการ — สามารถดาวน์โหลดรายงานฉบับเต็ม <code>latest_report.html</code> ได้จาก GitHub Actions Artifacts)
+            แสดงรายละเอียดในอีเมล {max_cards} รายการแรก (จัดหมวดความมั่นคงปลอดภัยขึ้นบนสุดแล้ว — ยังมีอีก <strong>{remain:,}</strong> รายการ สามารถดาวน์โหลดรายงานฉบับเต็ม <code>latest_report.html</code> ได้จาก GitHub Actions Artifacts)
           </div>
         """
 
@@ -1654,9 +1737,10 @@ def build_email_plain(date_th: str, time_th: str, site_results: List[SiteResult]
     for s in site_results:
         lines.append(
             f"- {s.site_name} [{s.status}] หน้า={s.pages_ok}/{s.pages_scanned} "
-            f"ไฟล์={s.files_ok}/{s.files_checked} Crit={s.critical_count} Warn={s.warning_count}"
+            f"ไฟล์={s.files_ok}/{s.files_checked} ข้ามDemo={s.skipped_demo_items} "
+            f"Crit={s.critical_count} Warn={s.warning_count}"
         )
-    all_f = [f for s in site_results for f in s.findings]
+    all_f = sorted([f for s in site_results for f in s.findings], key=finding_sort_key)
     if all_f:
         lines.append("\nรายการปัญหาที่พบ:")
         for i, f in enumerate(all_f[:50], start=1):
